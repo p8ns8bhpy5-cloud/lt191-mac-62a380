@@ -1,0 +1,9 @@
+Package: com.xiaoyu.locktime
+Name: 锁屏时间 (LockTime)
+Version: 1.0.0-1
+Architecture: iphoneos-arm64
+Description: 锁屏时间增强
+Maintainer: 小鱼 <xiaoyu@example.com>
+Author: 小鱼 <xiaoyu@example.com>
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000) | ellekit (>= 0.1), preferenceloader
