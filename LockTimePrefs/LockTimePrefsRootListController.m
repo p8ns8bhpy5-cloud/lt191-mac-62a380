@@ -11,6 +11,7 @@
 #import <Preferences/PSSpecifier.h>
 #import <Preferences/PSListController.h>
 #import <objc/runtime.h>
+#import <sys/stat.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist";
