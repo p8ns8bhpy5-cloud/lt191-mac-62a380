@@ -22,7 +22,6 @@
 			<key>label</key>
 			<string>启用插件</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -79,12 +78,19 @@
 			<key>label</key>
 			<string>颜色,透明度</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>时间1 · 时钟字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -100,18 +106,17 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>时间1 · 分钟字体（拆分时生效）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_importFont:</string>
 			<key>label</key>
 			<string>导入字体（文件 App）</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>时间1 · 分钟字体（拆分时生效）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -125,15 +130,6 @@
 			<key>label</key>
 			<string>选择分钟字体</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -210,12 +206,19 @@
 			<key>label</key>
 			<string>颜色,透明度（日期/星期）</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>日期 · 字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -231,18 +234,17 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>星期 · 字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_importFont:</string>
 			<key>label</key>
 			<string>导入字体（文件 App）</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>星期 · 字体</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -256,15 +258,6 @@
 			<key>label</key>
 			<string>选择星期字体</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -315,6 +308,14 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
 			<string>lt_pickFont:</string>
 			<key>fontKey</key>
 			<string>LunarFont</string>
@@ -323,15 +324,6 @@
 			<key>label</key>
 			<string>选择农历字体</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -382,6 +374,14 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
 			<string>lt_pickFont:</string>
 			<key>fontKey</key>
 			<string>CustomFont</string>
@@ -390,15 +390,6 @@
 			<key>label</key>
 			<string>选择自定义字体</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -435,7 +426,6 @@
 			<key>label</key>
 			<string>锁头缩放(倍)</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
