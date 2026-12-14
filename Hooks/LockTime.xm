@@ -7,6 +7,10 @@
 //
 //  目标环境：iOS 17.0，nathanlr（Serotonin rootless，ElleKit 注入），仅注入 SpringBoard。
 //
+//  强制使用 Logos internal generator：全部 %hook 走 method_setImplementation 纯
+//  runtime 替换，不生成 MSHookMessageEx、不链接 CydiaSubstrate.framework，保证
+//  NathanLR + ElleKit（进程内无独立 CydiaSubstrate）可直接加载。
+%config(generator=internal);
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -19,7 +23,10 @@
 #import <sys/file.h>
 #import <sys/stat.h>
 #import <errno.h>
-#import <substrate.h>
+// 不依赖 CydiaSubstrate：Makefile 设置 LOGOS_DEFAULT_GENERATOR=internal，
+// Logos 用 method_setImplementation 纯 runtime 生成 hook（自带 register_hook），
+// 不生成 MSHookMessageEx、不链接 CydiaSubstrate.framework。
+#import <objc/message.h>
 #import "clockformat.h"
 #import "lunar.h"
 
