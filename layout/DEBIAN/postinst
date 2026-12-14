@@ -1,21 +1,65 @@
 #!/bin/sh
 # LockTime（锁屏时间自定义）安装后脚本
-# 仅负责准备自定义字体库目录，不重启/不注销 SpringBoard：
-# 桌面侧 dylib 由 Sileo 安装完成后提示“注销”来加载，避免安装中途强杀桌面导致收尾异常。
+# 本插件只注入 SpringBoard（时间/日期/星期/农历标签 + 锁屏视图 hook），不涉及守护进程。
+# 故意不 killall SpringBoard：Sileo 安装完成后会提示“注销/Respring”，由用户手动注销一次
+# 即可加载新 dylib，避免安装中途强杀桌面导致收尾异常。任何一步失败都不阻塞安装（最后 exit 0）。
 #
-# 字体目录 /var/mobile/LockTime/Fonts 由 SpringBoard  tweak 与设置面板（均以 mobile 运行）共用。
-# 这里提前建好并放开权限，用户装完即可用 Filza 直接放入 ttf/otf/ttc，无需先打开一次设置。
+# 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
+#   deb 实体只放在传统目录
+#     /var/jb/Library/MobileSubstrate/DynamicLibraries/
+#   本脚本在安装后把同一份 dylib+filter 复制到 NathanLR/ElleKit 真机实际扫描的
+#     /var/jb/usr/lib/TweakInject/
+#   为什么 TweakInject 不直接打进 deb：曾在 data.tar 硬编码 TweakInject 深层文件却漏了
+#   多层父目录条目，真机 dpkg 解压报 “unable to create .../TweakInject/xxx.dylib.dpkg-new:
+#   No such file or directory”，导致包停在 unpacked、dpkg 不登记、设置入口消失。
+#   运行时复制不经过 dpkg 文件清单，可安全处理目录不存在 / 两目录为符号链接等情况。
+#   dylib 内 flock 单例锁保证两个目录都被扫描时只装配一个实例。
+# 历史教训：任何版本都不要 rm 掉 TweakInject 下的 LockTime 文件。
 
+# 定位越狱根目录（rootless 通常为 /var/jb；兼容个别环境直接挂根）。
+JBROOT=""
+for c in /var/jb ""; do
+    if [ -d "$c/Library/MobileSubstrate/DynamicLibraries" ] || [ -d "$c/usr/lib/TweakInject" ]; then
+        JBROOT="$c"
+        break
+    fi
+done
+
+if [ -n "$JBROOT" ]; then
+    DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+    TI="$JBROOT/usr/lib/TweakInject"
+
+    # 1) 传统目录权限归一（deb 实体文件所在）。
+    chmod 0755 "$DL/LockTime.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/LockTime.plist" 2>/dev/null || true
+
+    # 2) 复制到 TweakInject（NathanLR/ElleKit 实际扫描目录）。
+    #    - 目录不存在则创建；
+    #    - 若 TweakInject 本身是指向 DynamicLibraries 的符号链接，cp 会报 same file，
+    #      用 || true 忽略（此时本就是同一份文件，无需复制）；
+    #    - 复制失败也不阻塞安装，DynamicLibraries 那份仍在。
+    if [ -d "$DL" ]; then
+        mkdir -p "$TI" 2>/dev/null || true
+        if [ -d "$TI" ]; then
+            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist"; do
+                [ -f "$f" ] || continue
+                cp -f "$f" "$TI/" 2>/dev/null || true
+                if [ "$(basename "$f")" = "LockTime.dylib" ]; then
+                    chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true
+                else
+                    chmod 0644 "$TI/LockTime.plist" 2>/dev/null || true
+                fi
+            done
+        fi
+    fi
+fi
+
+# 3) 自定义字体库目录：SpringBoard tweak 与设置面板（均以 mobile 运行）共用。
+#    提前建好并放开权限，用户装完即可用 Filza 直接放入 ttf/otf/ttc，无需先打开一次设置。
 FONT_DIR="/var/mobile/LockTime/Fonts"
-
 mkdir -p "$FONT_DIR" 2>/dev/null || true
-
-# 归属 mobile（uid/gid 通常为 501）；名字解析失败时用数字 id 兜底，均不阻塞安装。
 chown mobile:mobile /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || \
     chown 501:501 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
-
-# 目录 0777：保证 mobile（SpringBoard/设置）与 root（Filza）都能读写；
-# 字体文件本身由写入方按 0666/0644 落地，读取方只要有 r 即可。
 chmod 0777 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
 
 exit 0

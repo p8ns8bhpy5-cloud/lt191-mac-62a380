@@ -14,6 +14,10 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <math.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <sys/file.h>
+#import <errno.h>
 #import <substrate.h>
 #import "clockformat.h"
 #import "lunar.h"
@@ -1961,7 +1965,32 @@ static BOOL gDateRestoring = NO;
 %end
 
 // ===================== 加载入口 =====================
+// ===================== 进程级单例锁（双目录防重复注入） =====================
+// deb 实体放 /var/jb/Library/MobileSubstrate/DynamicLibraries（dpkg 登记），
+// postinst 再复制一份到 NathanLR/ElleKit 实际扫描的 /var/jb/usr/lib/TweakInject。
+// 若注入器两个目录都扫描，同一 dylib 会在 SpringBoard 被加载两次，产生两套标签/重复 hook。
+// 用 flock 排他锁保证只有第一个实例装配：
+//   >=0 已持锁（fd 故意不 close，进程存活期间一直持有，退出时内核自动释放）；
+//   -1  锁机制不可用（fail-open，绝不因此阻止加载）；
+//   -2  已有另一镜像实例持锁（本实例为重复加载，应直接退出）。
+static int ltAcquireSingletonLock(void) {
+    const char *lockPath = "/var/mobile/Library/LockTime.singleton.lock";
+    int fd = open(lockPath, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) return -1;
+    chmod(lockPath, 0666);
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+    int savedErrno = errno;
+    close(fd);
+    if (savedErrno == EWOULDBLOCK) return -2;
+    return -1;
+}
+
 %ctor {
+    int ltLockState = ltAcquireSingletonLock();
+    if (ltLockState == -2) {
+        // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
+        return;
+    }
     writeLog(@"LockTime 已加载（iOS17 nathanlr rootless）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); });
