@@ -22,6 +22,7 @@
 			<key>label</key>
 			<string>启用插件</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -78,18 +79,61 @@
 			<key>label</key>
 			<string>颜色,透明度</string>
 		</dict>
+
 		<dict>
-			<key>autoCorrectionType</key>
-			<string>NoAutoCorrection</string>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>default</key>
-			<string></string>
-			<key>key</key>
-			<string>TimeFont</string>
+			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>字体文件</string>
+			<string>时间1 · 时钟字体</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>TimeFont</string>
+			<key>fontSegment</key>
+			<integer>0</integer>
+			<key>label</key>
+			<string>选择时钟字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>时间1 · 分钟字体（拆分时生效）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>TimeFont</string>
+			<key>fontSegment</key>
+			<integer>1</integer>
+			<key>label</key>
+			<string>选择分钟字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -144,7 +188,7 @@
 			<key>key</key>
 			<string>DateXY</string>
 			<key>label</key>
-			<string>位置</string>
+			<string>位置（日期/星期）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -154,7 +198,7 @@
 			<key>key</key>
 			<string>DateSizeWeight</string>
 			<key>label</key>
-			<string>字号,粗细</string>
+			<string>字号,粗细（日期/星期）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -164,20 +208,130 @@
 			<key>key</key>
 			<string>DateColorHex</string>
 			<key>label</key>
-			<string>颜色,透明度</string>
+			<string>颜色,透明度（日期/星期）</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>日期 · 字体</string>
 		</dict>
 		<dict>
-			<key>autoCorrectionType</key>
-			<string>NoAutoCorrection</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>DateFont</string>
+			<key>fontSegment</key>
+			<integer>0</integer>
+			<key>label</key>
+			<string>选择日期字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>星期 · 字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>DateFont</string>
+			<key>fontSegment</key>
+			<integer>1</integer>
+			<key>label</key>
+			<string>选择星期字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>农历（并入日期日历，独立样式）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>key</key>
+			<string>LunarEnabled</string>
+			<key>label</key>
+			<string>显示农历</string>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
 			<key>default</key>
-			<string>/</string>
+			<string>220,86</string>
 			<key>key</key>
-			<string>DateFont</string>
+			<string>LunarXY</string>
 			<key>label</key>
-			<string>字体文件</string>
+			<string>农历位置 X,Y</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>16,4</string>
+			<key>key</key>
+			<string>LunarSizeWeight</string>
+			<key>label</key>
+			<string>农历字号,粗细</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>FFFFFF,100</string>
+			<key>key</key>
+			<string>LunarColorHex</string>
+			<key>label</key>
+			<string>农历颜色,透明度</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>LunarFont</string>
+			<key>fontSegment</key>
+			<integer>-1</integer>
+			<key>label</key>
+			<string>选择农历字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -225,17 +379,26 @@
 			<string>颜色,透明度</string>
 		</dict>
 		<dict>
-			<key>autoCorrectionType</key>
-			<string>NoAutoCorrection</string>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>default</key>
-			<string></string>
-			<key>key</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
 			<string>CustomFont</string>
+			<key>fontSegment</key>
+			<integer>-1</integer>
 			<key>label</key>
-			<string>字体文件</string>
+			<string>选择自定义字体</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体（文件 App）</string>
+		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -272,55 +435,30 @@
 			<key>label</key>
 			<string>锁头缩放(倍)</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>key</key>
-			<string>QuickHideBg</string>
-			<key>label</key>
-			<string>锁屏快捷键隐藏背景保留功能</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>key</key>
-			<string>HideFlashlight</string>
-			<key>label</key>
-			<string>隐藏手电筒快捷键（背景和图标）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>key</key>
-			<string>HideCamera</string>
-			<key>label</key>
-			<string>隐藏相机快捷键（背景和图标）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>key</key>
-			<string>LunarCarrierEnabled</string>
-			<key>label</key>
-			<string>农历替换运营商（锁屏）</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footer</key>
-			<string>/var/mobile/LockTime/Fonts</string>
-			<key>footerText</key>
-			<string>/var/mobile/LockTime/Fonts</string>
+			<string>字体库目录（也可用 Filza 直接放入 ttf/otf/ttc，再点“选择字体”）：/var/mobile/LockTime/Fonts</string>
 			<key>label</key>
-			<string>字体文件夹</string>
+			<string>字体库</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_importFont:</string>
+			<key>label</key>
+			<string>导入字体到字体库（文件 App）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_refreshFonts:</string>
+			<key>label</key>
+			<string>刷新字体列表</string>
 		</dict>
 	</array>
 	<key>title</key>

@@ -59,8 +59,6 @@ static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
     return [v integerValue];
 }
 
-// 锁屏快捷键应用（前置声明，applyStyles 使用）
-static void applyQuickActionsAll(void);
 // 原生时间恢复与日期/星期布局（refreshTexts 在定义之前调用，前置声明）
 static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
@@ -229,24 +227,35 @@ static CGFloat weightValueTime6(NSInteger n) {
 
 // 文件名（含扩展名）→ PostScript 名，供 UIFont fontWithName: 查找
 static NSDictionary<NSString *, NSString *> *gFontMap = nil;
+// 本进程已成功注册过的字体文件绝对路径：Darwin 通知会多次触发 registerCustomFonts，
+// CTFontManager 对同一 URL 重复注册会返回 false 并刷“注册失败”日志，故去重。
+static NSMutableSet<NSString *> *gRegisteredFontPaths = nil;
 
 static void registerCustomFonts(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:kFontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (!gRegisteredFontPaths) gRegisteredFontPaths = [NSMutableSet set];
 
     NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
     NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:kFontsDir error:nil] ?: @[];
     for (NSString *name in files) {
         NSString *lower = name.lowercaseString;
-        if (![lower hasSuffix:@".ttf"] && ![lower hasSuffix:@".otf"]) continue;
+        // 支持 ttf / otf / ttc（ttc 为字体集合，CTFontManager 可直接注册，取首个字体的 PostScript 名）
+        if (![lower hasSuffix:@".ttf"] && ![lower hasSuffix:@".otf"] && ![lower hasSuffix:@".ttc"]) continue;
         NSString *path = [kFontsDir stringByAppendingPathComponent:name];
         NSURL *url = [NSURL fileURLWithPath:path];
-        CFErrorRef err = NULL;
-        Boolean ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
-        if (!ok) {
-            writeLog([NSString stringWithFormat:@"[FONT] 注册失败 %@", name]);
-            if (err) CFRelease(err);
-            continue;
+        if (![gRegisteredFontPaths containsObject:path]) {
+            CFErrorRef err = NULL;
+            Boolean ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+            if (!ok) {
+                // 重复注册（进程内已注册）在部分系统版本也会返回 false，仅在确有 error 时记录
+                if (err) {
+                    writeLog([NSString stringWithFormat:@"[FONT] 注册失败 %@: %@", name, err]);
+                    CFRelease(err);
+                }
+            } else {
+                [gRegisteredFontPaths addObject:path];
+            }
         }
         // 用公开 URL 属性构造字体描述符，读取 PostScript 名供 UIFont fontWithName: 查找
         NSDictionary<NSString *, NSURL *> *attrs = @{ (__bridge NSString *)kCTFontURLAttribute: url };
@@ -324,17 +333,16 @@ static BOOL      gDateCompact = NO;   // 中文去月日（11/1）；英文开�
 static BOOL      gTimeSplit = NO;
 // 时间1 激活状态：1=显示自定义时间，0=不显示（时间2 已独立成插件）
 static NSInteger gTimeActive = 1;
-// —— 锁屏快捷键（功能设置组）——
-static BOOL      gQuickHideBg = NO;      // 隐藏快捷键背景（保留图标与功能）
-static BOOL      gHideFlashlight = NO;   // 隐藏手电筒（背景+图标）
-static BOOL      gHideCamera = NO;      // 隐藏相机（背景+图标）
-// —— 农历替换运营商（功能设置组，仅锁屏状态栏；不含生肖年，白色粗体）——
-static BOOL      gLunarCarrierEnabled = NO;
-// 总开关缓存：UILabel setText:/setAttributedText: 为高频回调，不在该路径内重读盘 plist；
-// 仅在 applyStyles / prefsChanged 低频时机刷新，hook 内只读这两个缓存 BOOL。
-static BOOL      gLunarCarrierPrefOn = YES;
-// 偏好缓存是否已从磁盘初始化（冷启动兜底：未加载时在首次命中路径只同步读盘一次，之后只读缓存）。
-static BOOL      gLunarCarrierPrefsLoaded = NO;
+// 农历（并入日期日历组，独立标签 gLunarLabel，与日期/星期同样可设位置/字号/粗细/颜色/字体）
+static BOOL      gLunarEnabled = NO;
+static CGFloat   gLunarX = 220, gLunarY = 90, gLunarS = 18;
+static NSInteger gLunarW = 4;
+static UIFont   *gLunarFont = nil;
+static UIColor  *gLunarColor = nil;
+static UILabel  *gLunarLabel = nil;
+// 农历文本缓存（每分钟刷新，避免重复换算）
+static NSString *gCachedLunarText = @"";
+static NSInteger gCachedLunarDay = -1;
 
 // ===================== 系统锁屏小组件（widget）移动状态 =====================
 // 只移动系统原生锁屏小组件/封面卡片；本插件自定义的时间/日期/星期/文本标签始终不受影响。
@@ -540,63 +548,11 @@ static BOOL isStatusBarOrSwitcher(UIView *v) {
     return NO;
 }
 
-// ===================== 农历替换运营商（仅锁屏状态栏，不含生肖年） =====================
-// 运营商文本识别：覆盖中文运营商与英文运营商名。
-static BOOL ltIsCarrierText(NSString *s) {
-    if (![s isKindOfClass:[NSString class]] || !s.length) return NO;
-    static NSArray<NSString *> *keywords = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        keywords = @[@"移动", @"联通", @"电信", @"全球通", @"CMCC",
-                     @"China Mobile", @"China Unicom", @"China Telecom"];
-    });
-    for (NSString *k in keywords) if ([s containsString:k]) return YES;
-    return NO;
-}
+// ===================== 农历（并入日期日历组） =====================
+// 农历字符串由 Sources/lunar.m 的 ltLunarCarrierDateString() 提供（公历→农历月日，不含生肖年）。
+// 这里只保留“取当天农历文本”的轻量缓存，供日期组的独立农历标签使用；不再替换状态栏运营商。
 
-// 沿父链判断标签是否位于状态栏视图内（只认 StatusBar，不把切换器纳入，避免误伤桌面其它标签）。
-static BOOL ltLabelInStatusBar(UIView *v) {
-    UIView *node = v;
-    while (node) {
-        if ([NSStringFromClass([node class]) containsString:@"StatusBar"]) return YES;
-        node = node.superview;
-    }
-    return NO;
-}
-
-// 生成白色粗体农历富文本：沿用 v42 默认字号 14、Heavy；bold 变体构造失败时回退原字体；
-// 农历字符串为空（超出数据表范围）时返回 nil，由调用方放行原生文本。
-static NSAttributedString *ltLunarCarrierAttributedText(UIFont *base) {
-    NSString *lunar = ltLunarCarrierDateString();
-    if (!lunar.length) return nil;
-    UIFont *f = base ?: [UIFont systemFontOfSize:14 weight:UIFontWeightHeavy];
-    UIFont *bold = [UIFont fontWithDescriptor:[[f fontDescriptor]
-        fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitBold] size:f.pointSize];
-    if (!bold) bold = f;
-    return [[NSAttributedString alloc] initWithString:lunar
-                                          attributes:@{NSFontAttributeName: bold,
-                                                       NSForegroundColorAttributeName: [UIColor whiteColor]}];
-}
-
-// 集中读取农历相关偏好到全局缓存（低频路径调用：%ctor 初始化、applyStyles、prefsChanged；
-// 冷启动首次命中前若尚未加载，判定函数内会惰性调用一次）。
-static void ltReadLunarCarrierPrefs(void) {
-    NSDictionary *prefs = loadPrefs();
-    gLunarCarrierPrefOn = prefEnabled();
-    gLunarCarrierEnabled = (readInt(prefs, @"LunarCarrierEnabled", 0) == 1);
-    gLunarCarrierPrefsLoaded = YES;
-}
-
-// 命中判定：总开关缓存 + 农历开关均开启、位于状态栏、且为锁屏（局部 y>10；桌面任务栏 y=0 不替换）。
-// 高频 UILabel 回调内只读全局缓存；仅在冷启动尚未初始化时同步读盘一次（一次性，之后走缓存）。
-static BOOL ltShouldReplaceCarrierLabel(UIView *label, NSString *text) {
-    if (!gLunarCarrierPrefsLoaded) ltReadLunarCarrierPrefs();
-    if (!gLunarCarrierPrefOn || !gLunarCarrierEnabled) return NO;
-    if (!ltIsCarrierText(text)) return NO;
-    if (!ltLabelInStatusBar(label)) return NO;
-    return label.frame.origin.y > 10;
-}
-
+// ===================== 全屏容器/锚点辅助 =====================
 // 沿标签父链选择全屏容器作为兜底：从标签往上，第一个高度 ≥75% 屏高的节点即停（低层优先），
 // 避免一路爬到静态 window 而脱离锁屏动画层级。
 static UIView *fullscreenAncestor(UIView *label) {
@@ -666,29 +622,6 @@ static UIWindow *bestDisplayWindow(void) {
     return best;
 }
 
-// 主动遍历窗口树，把已存在、但错过首次 setter 的锁屏运营商标签补替换为农历。
-// 冷启动 / 注销后视图树逐步就绪，由 applyStyles 与启动短延时回调多次调用；只命中状态栏锁屏运营商，
-// 桌面任务栏与其它标签不受影响。必须在主线程调用。
-static void ltSweepCarrierLabels(void) {
-    if (!gLunarCarrierPrefsLoaded) ltReadLunarCarrierPrefs();
-    if (!gLunarCarrierPrefOn || !gLunarCarrierEnabled) return;
-    for (UIWindow *win in collectWindows()) {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if ([v isKindOfClass:[UILabel class]]) {
-                UILabel *label = (UILabel *)v;
-                NSString *carrierText = label.text ?: label.attributedText.string;
-                if (ltShouldReplaceCarrierLabel(label, carrierText)) {
-                    NSAttributedString *lunar = ltLunarCarrierAttributedText(label.font);
-                    if (lunar) label.attributedText = lunar;
-                }
-            }
-            for (UIView *sub in v.subviews) [stack addObject:sub];
-        }
-    }
-}
-
 // ===================== 文本刷新 =====================
 static void refreshTexts(void) {
     if (gTimeActive == 0) restoreNativeTime();   // 时间1 关闭：每次刷新兜底恢复原生时间
@@ -710,12 +643,28 @@ static void refreshTexts(void) {
         }
     }
     if (!gDateWeekEnabled) {
-        // 日期星期关闭兜底：强制隐藏自定义日期/星期（防 applyStyles 之外的重显示路径）
+        // 日期星期关闭兜底：强制隐藏自定义日期/星期/农历（防 applyStyles 之外的重显示路径）
         if (gDateLabel) gDateLabel.hidden = YES;
         if (gWeekLabel) gWeekLabel.hidden = YES;
+        if (gLunarLabel) gLunarLabel.hidden = YES;
     }
     if (gDateLabel) gDateLabel.text = ltDateString(gDateWeekEnglish, gDateCompact);
     if (gWeekLabel) gWeekLabel.text = ltWeekdayString(gWeekPrefix, gDateWeekEnglish);
+    // 农历：仅在日期组总开关 + 农历子开关都开启时显示；按“天”缓存，跨天自动重算
+    if (gLunarLabel) {
+        if (gDateWeekEnabled && gLunarEnabled) {
+            NSDateComponents *dc = [[NSCalendar currentCalendar]
+                components:NSCalendarUnitDay fromDate:[NSDate date]];
+            if (dc.day != gCachedLunarDay) {
+                gCachedLunarDay = dc.day;
+                gCachedLunarText = ltLunarCarrierDateString() ?: @"";
+            }
+            gLunarLabel.text = gCachedLunarText;
+            gLunarLabel.hidden = (gCachedLunarText.length == 0);
+        } else {
+            gLunarLabel.hidden = YES;
+        }
+    }
     layoutDateWeekViews(0);   // 文字更新后按右缘重新布局（修复英文/中文切换错位）
     if (gCustomLabel) {
         gCustomLabel.text = gCustomText;
@@ -1354,7 +1303,7 @@ static void placeRightAligned(UILabel *lab, CGFloat rightX, CGFloat topY, CGFloa
     lab.frame = f;
 }
 
-// 日期 / 星期布局应用：用缓存参数重算位置与字体颜色（文字更新后调用，保证右缘/尺寸与当前文字一致）
+// 日期 / 星期 / 农历布局应用：用缓存参数重算位置与字体颜色（文字更新后调用，保证右缘/尺寸与当前文字一致）
 static void layoutDateWeekViews(CGFloat containerW) {
     if (containerW <= 0) containerW = [UIScreen mainScreen].bounds.size.width;
     if (gDateLabel) {
@@ -1366,6 +1315,13 @@ static void layoutDateWeekViews(CGFloat containerW) {
         placeCentered(gWeekLabel, gWeekX, gWeekY, gWeekS + 10, containerW);
         gWeekLabel.font = gWeekFont;
         gWeekLabel.textColor = gWeekColor;
+    }
+    if (gLunarLabel) {
+        // 农历默认与日期同样右对齐（X 为右边缘），用户可在面板用独立 X/Y 调整；
+        // 也可把 LunarAlign 设为 center 走居中。这里统一右对齐，和日期成组。
+        placeRightAligned(gLunarLabel, gLunarX, gLunarY, gLunarS + 10, containerW);
+        gLunarLabel.font = gLunarFont;
+        gLunarLabel.textColor = gLunarColor;
     }
 }
 
@@ -1391,11 +1347,13 @@ static void ensureContainer(void) {
     gMinuteLabel = makeLabel();
     gDateLabel = makeLabel();
     gWeekLabel = makeLabel();
+    gLunarLabel = makeLabel();
     gCustomLabel = makeLabel();
     [gContainer addSubview:gHourLabel];
     [gContainer addSubview:gMinuteLabel];
     [gContainer addSubview:gDateLabel];
     [gContainer addSubview:gWeekLabel];
+    [gContainer addSubview:gLunarLabel];
     [gContainer addSubview:gCustomLabel];
 
     writeLog([NSString stringWithFormat:
@@ -1435,9 +1393,7 @@ static void applyStyles(void) {
     }
 
     NSDictionary *prefs = loadPrefs();
-    // 低频入口一次性读取农历偏好缓存（总开关 + 农历开关），供高频 UILabel hook 只读，避免重复读盘
-    ltReadLunarCarrierPrefs();
-    BOOL masterOn = gLunarCarrierPrefOn;
+    BOOL masterOn = prefEnabled();
     if (!masterOn) {
         // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
         gContainer.hidden = YES;
@@ -1470,17 +1426,11 @@ static void applyStyles(void) {
     // 时间1 激活组；时间1 拆分开关（时间1 无拉伸/玻璃）
     gTimeActive = resolveTimeActive(prefs);
     gTimeSplit = (readInt(prefs, @"TimeSplit", 0) == 1);
-    // 锁屏快捷键（功能设置组）
-    gQuickHideBg = (readInt(prefs, @"QuickHideBg", 0) == 1);
-    gHideFlashlight = (readInt(prefs, @"HideFlashlight", 0) == 1);
-    gHideCamera = (readInt(prefs, @"HideCamera", 0) == 1);
 
     // 系统原生小组件垂直偏移与锁头位置缩放（不影响自定义标签）
     readWidgetOffsets();
     sweepWidgetViews();
     hideLockScreenExtras();
-    // 锁屏快捷键（功能设置组）
-    applyQuickActionsAll();
 
     // —— 时间：按激活组渲染（时间1 / 时间2 互斥；玻璃效果参考 BigTime） ——
     CGFloat hX, hY, mX, mY, hS, mS;
@@ -1532,18 +1482,19 @@ static void applyStyles(void) {
         }
     }
 
-    // —— 日期 / 星期（同一设置组，共用总开关与英文开关） ——
+    // —— 日期 / 星期 / 农历（同一设置组，共用总开关与英文开关） ——
     if (!gDateWeekEnabled) {
-        // 子开关关闭：隐藏自定义日期 / 星期标签，恢复原生日期星期；时间等其它功能不受影响
+        // 子开关关闭：隐藏自定义日期 / 星期 / 农历标签，恢复原生日期星期；时间等其它功能不受影响
         gDateLabel.hidden = YES;
         gWeekLabel.hidden = YES;
+        gLunarLabel.hidden = YES;
         restoreDateWeekNative();
     } else {
         gDateLabel.hidden = NO;
         gWeekLabel.hidden = NO;
 
-        // 日期 / 星期合并（v109）：DateXY=“日期X,日期Y/星期X,星期Y”，DateSizeWeight/DateColorHex/DateFont
-        // 同理斜杠双值（前日期 / 后星期）；星期段留空 = 用默认（300,168 / 24,4 / 白 / 系统字体）
+        // 日期 / 星期双段：DateXY=“日期X,日期Y/星期X,星期Y”，DateSizeWeight/DateColorHex/DateFont
+        // 同理斜杠双值（前日期 / 后星期）；星期段留空 = 用默认（日期右缘 +20、同 Y）
         NSArray<NSString *> *dwp = splitPair(prefs[@"DateXY"]);
         parseXY(dwp[0], 220, 60, &gDateX, &gDateY);   // 默认 220,60（与面板一致）；日期 X 为文本右边缘，右对齐向左延伸
         if (dwp[1].length) {
@@ -1560,6 +1511,15 @@ static void applyStyles(void) {
         NSArray<NSString *> *dwc = splitPair(prefs[@"DateColorHex"]);
         gDateColor = parseHexColor(dwc[0], prefs, @"Date");
         gWeekColor = parseHexColor(dwc[1], prefs, @"Date");
+
+        // 农历（并入日期日历组，独立样式 key，与日期/星期同口径）：
+        // LunarEnabled 开关；LunarXY=X,Y（X 为右边缘，右对齐）；LunarSizeWeight=大小,粗细；
+        // LunarColorHex=色号,透明度；LunarFont=字体文件名（由面板“选择字体”写入）。
+        gLunarEnabled = (readInt(prefs, @"LunarEnabled", 0) == 1);
+        readXY(prefs, @"Lunar", gDateX, gDateY + 26, &gLunarX, &gLunarY);
+        readSizeWeight(prefs, @"Lunar", 16, 4, &gLunarS, &gLunarW);
+        gLunarFont = resolveLabelFont(prefs, @"Lunar", gLunarS, gLunarW);
+        gLunarColor = readHexColor(prefs, @"Lunar");
 
         // 星期前缀（可自定义，默认“周”；英文时忽略前缀）
         id wp = prefs[@"WeekPrefix"];
@@ -1580,50 +1540,11 @@ static void applyStyles(void) {
     gCustomLabel.textColor = readHexColor(prefs, @"Custom");
 
     refreshTexts();
-    // 补替换冷启动期间错过首次 setter 的锁屏运营商标签（此时视图树已就绪，立即生效，不等下一次系统重设）
-    ltSweepCarrierLabels();
     writeLog([NSString stringWithFormat:
-        @"[STYLE] 激活=%ld 拆分=%d 时(%.0f,%.0f,%.0f) 分(%.0f,%.0f,%.0f) 快捷键(背景=%d 手电=%d 相机=%d) 农历运营商=%d 日期星期EN=%d 开关=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
+        @"[STYLE] 激活=%ld 拆分=%d 时(%.0f,%.0f,%.0f) 分(%.0f,%.0f,%.0f) 农历=%d 日期星期EN=%d 开关=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
         (long)gTimeActive, gTimeSplit, hX, hY, hS, mX, mY, mS,
-        gQuickHideBg, gHideFlashlight, gHideCamera, gLunarCarrierEnabled,
+        gLunarEnabled,
         gDateWeekEnglish, gDateWeekEnabled, gLockX, gLockY, gLockScale]);
-}
-
-// ============ 锁屏快捷键（功能设置组）：背景=按钮内 UIVisualEffectView（圆形毛玻璃底），图标=UIImageView ============
-// 手电筒在左（frame x 小）、相机在右（iOS17 常规布局，LockTime(4).log 实证 x≈15 / x≈219）
-static BOOL quickButtonIsLeft(UIView *btn) {
-    if (!btn.window) return NO;
-    CGPoint o = [btn convertPoint:CGPointZero toView:btn.window];
-    return o.x < 100;
-}
-static void applyQuickActions(UIView *btn) {
-    if (!prefEnabled()) return;
-    BOOL isLeft = quickButtonIsLeft(btn);
-    // 全隐藏：手电筒（左）/ 相机（右）背景+图标
-    if (isLeft && gHideFlashlight) { btn.hidden = YES; return; }
-    if (!isLeft && gHideCamera) { btn.hidden = YES; return; }
-    // 隐藏背景保留功能图标：隐藏按钮内所有 UIVisualEffectView（圆形毛玻璃底）
-    if (gQuickHideBg) {
-        NSMutableArray *stack = [NSMutableArray arrayWithArray:btn.subviews];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if ([v isKindOfClass:[UIVisualEffectView class]]) v.hidden = YES;
-            for (UIView *s in v.subviews) [stack addObject:s];
-        }
-    }
-}
-// 对所有锁屏快捷键按钮应用一次（prefsChanged / 锁屏出现时调用）
-static void applyQuickActionsAll(void) {
-    for (UIWindow *win in collectWindows()) {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if ([v isKindOfClass:NSClassFromString(@"CSQuickActionsButton")]) {
-                applyQuickActions(v);
-            }
-            for (UIView *sub in v.subviews) [stack addObject:sub];
-        }
-    }
 }
 
 // ===================== 定时器（GCD，仅锁屏可见时运行，主线程队列） =====================
@@ -1710,9 +1631,7 @@ static void prefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
             hideLockScreenExtras();
             sweepWidgetViews();
         } else {
-            // 总开关关闭：同步清空农历缓存，高频 UILabel hook 立即放行原生运营商文本
-            gLunarCarrierPrefOn = NO;
-            gLunarCarrierEnabled = NO;
+            // 总开关关闭：恢复系统原生时间/日期/小组件/锁头/附加元素
             restoreNativeTime();
             restoreDateWeekNative();
             restoreAllWidgetFrames();
@@ -1774,19 +1693,6 @@ static BOOL gDateRestoring = NO;
     } else if (prefEnabled() && !gDateRestoring) {
         if ([(UIView *)self isHidden]) { gDateRestoring = YES; [(UIView *)self setHidden:NO]; gDateRestoring = NO; }
     }
-}
-%end
-
-// ===================== hook：锁屏快捷键（手电筒 / 相机，功能设置组） =====================
-// CSQuickActionsButton：86x86，内部 UIView(50x50) > UIVisualEffectView（圆形背景）+ UIImageView（图标）
-%hook CSQuickActionsButton
-- (void)layoutSubviews {
-    %orig;
-    applyQuickActions((UIView *)self);
-}
-- (void)didMoveToWindow {
-    %orig;
-    applyQuickActions((UIView *)self);
 }
 %end
 
@@ -2054,47 +1960,10 @@ static BOOL gDateRestoring = NO;
 }
 %end
 
-// ===================== hook：锁屏状态栏运营商 → 农历（功能设置组单开关，不含生肖年） =====================
-// 仅当总开关与「农历替换运营商」开关同时开启、标签位于状态栏、且为锁屏（局部 y>10）时替换；
-// 桌面顶部任务栏（y=0）及其它标签保持原生。关闭开关或总开关直接 %orig 放行，恢复原生运营商。
-%hook UILabel
-
-- (void)setText:(NSString *)text {
-    if (ltShouldReplaceCarrierLabel(self, text)) {
-        NSAttributedString *lunar = ltLunarCarrierAttributedText(self.font);
-        if (lunar) {
-            // 先放行原生设置完成布局与字号，再回到主线程覆盖为农历富文本，避免在 setter 内重入；
-            // 异步回调里二次判定开关与文本，防止等待期间开关已关闭仍被改成农历。
-            %orig;
-            __weak typeof(self) weakSelf = self;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                if (!ltShouldReplaceCarrierLabel(strongSelf, strongSelf.text)) return;
-                [strongSelf setAttributedText:lunar];
-            });
-            return;
-        }
-    }
-    %orig;
-}
-
-- (void)setAttributedText:(NSAttributedString *)text {
-    if (ltShouldReplaceCarrierLabel(self, text.string)) {
-        NSAttributedString *lunar = ltLunarCarrierAttributedText(self.font);
-        if (lunar) { %orig(lunar); return; }
-    }
-    %orig;
-}
-
-%end
-
 // ===================== 加载入口 =====================
 %ctor {
     writeLog(@"LockTime 已加载（iOS17 nathanlr rootless）");
     @autoreleasepool {
-        // 加载即同步读取农历偏好缓存：早于状态栏运营商标签首次 setter，避免冷启动缓存初始 NO 错过替换
-        ltReadLunarCarrierPrefs();
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                          NULL, &prefsChanged,
@@ -2128,13 +1997,6 @@ static BOOL gDateRestoring = NO;
             NSString *src = [NSString stringWithFormat:@"boot-%.1fs", d.doubleValue];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ lockScreenDidAppear(src); });
-        }
-
-        // 农历运营商补替换：视图树逐步就绪的最早几个短时机主动 sweep，冷启动/注销后即时生效，
-        // 不等到 1s 起的锁屏出现兜底；后续 lockScreenDidAppear → applyStyles 内 sweep 再兜底一次。
-        for (NSNumber *d in @[@0.15, @0.4, @0.8]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ ltSweepCarrierLabels(); });
         }
     }
 }
