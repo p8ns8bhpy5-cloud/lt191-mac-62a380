@@ -17,6 +17,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <errno.h>
 #import <substrate.h>
 #import "clockformat.h"
