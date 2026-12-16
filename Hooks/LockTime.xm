@@ -849,6 +849,7 @@ static NSTimeInterval gMusicInteractionAt = 0;       // significantUserInteracti
 // gTapIntent: -1=无待确认意图 0=意图收起(时间回大时间) 1=意图展开(时间缩 compact)；gTapIntentAt=设置时刻。
 static NSInteger        gTapIntent = -1;
 static NSTimeInterval  gTapIntentAt = 0;
+static NSInteger        gTapIntentConfirmFrames = 0;   // 160：几何权威目标连续与意图一致的帧数（防单帧抖动假确认）
 static NSTimeInterval  gLastKickAt = 0;              // 158：KickLink 同一物理触摸多入口(UIWindow/PLPlatter/interactionBegan)去重
 static NSTimeInterval gMusicExpandLastLog = 0;
 static NSTimeInterval gMusicStructDumpAt = 0;
@@ -4097,11 +4098,27 @@ static void BTShrinkTick(CADisplayLink *link) {
         // compact 目标预判反向，这里在“几何权威目标”确认前直接采用意图，让 BTAltStep 下一帧(~16ms)即启动。
         if (gTapIntent >= 0) {
             BOOL geomWant = (bigArt || musicExpanded) && !gMusicMainCardGone;
-            BOOL intentConfirms = (gTapIntent == 1) ? geomWant : !geomWant;
-            if (intentConfirms) {
-                gTapIntent = -1;   // 几何权威目标已翻转到意图方向，交接给几何
-            } else if (now - gTapIntentAt >= 1.5) {
-                gTapIntent = -1;   // 兜底：1.5s 几何仍未确认（误点控件/系统未切换），回归几何权威
+            BOOL matches = (gTapIntent == 1) ? geomWant : !geomWant;
+            NSTimeInterval intentAge = now - gTapIntentAt;
+            if (matches) gTapIntentConfirmFrames++;
+            else gTapIntentConfirmFrames = 0;
+            // 160 修复“缩一点又回弹再完全缩小”：
+            //  · 0.45s 锁定窗口（≈一次形变时长，覆盖系统 CA 慢启动前半段）内 wantAlt 严格跟随意图，
+            //    不做几何确认清除——此期间 state/几何信号会抖动，单帧假确认会让 wantAlt 翻转、BTAltStep 中途反向；
+            //  · 窗口后需 geomWant 连续 2 帧与意图一致才交接给几何权威；
+            //  · 1.5s 仍未确认（误点控件/系统未切换）超时回退。
+            if (intentAge >= 0.45 && gTapIntentConfirmFrames >= 2) {
+                writeLog([NSString stringWithFormat:
+                    @"[TAP-INTENT] 确认交接 intent=%ld age=%.2f geomWant=%d frames=%ld",
+                    (long)gTapIntent, intentAge, geomWant, (long)gTapIntentConfirmFrames]);
+                gTapIntent = -1;
+                gTapIntentConfirmFrames = 0;
+            } else if (intentAge >= 1.5) {
+                writeLog([NSString stringWithFormat:
+                    @"[TAP-INTENT] 超时回退 intent=%ld age=%.2f geomWant=%d",
+                    (long)gTapIntent, intentAge, geomWant]);
+                gTapIntent = -1;
+                gTapIntentConfirmFrames = 0;
             } else {
                 wantAlt = (gTapIntent == 1);
             }
@@ -4355,22 +4372,29 @@ static NSTimeInterval gMusicTouchKickAt = 0;
 static void BTMusicTouchNotify(NSString *src, UIView *hit) {
     if (gTimeActive != 2) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    // 158：点击意图每次真实触摸都刷新（放在 100ms 去重之前，保证快速连点方向正确）。
-    // 同一物理触摸的 UIWindow/PLPlatter 两入口在同一 runloop 内连续发生、中间无 tick，读到的
-    // gAltTarget 相同，故两次算出的意图一致，不会因重复入口而翻转。
     BOOL isControl = BTViewIsControl(hit);
-    if (isControl) {
-        // 点播放/进度等控件不切换封面：撤销任何尚未被几何确认的预判，避免误驱动时间动画。
+    // 160：UIWindow 是所有触摸总入口、hit 为最深 hit-test 视图，控件判断最准。即使本次被 100ms 去重
+    // 拦截，也允许它做“点到播放/进度等控件→撤销预判”的仲裁（只清意图，不重复 Kick/日志）。
+    if (isControl && gTapIntent >= 0) {
+        writeLog([NSString stringWithFormat:
+            @"[TAP-INTENT] 控件点击撤销预判 hit=%@ prevIntent=%ld",
+            NSStringFromClass(hit.class) ?: @"-", (long)gTapIntent]);
         gTapIntent = -1;
-    } else {
+        gTapIntentConfirmFrames = 0;
+    }
+    // 160：同一物理触摸会经 UIWindow/PLPlatter 多入口，100ms 去重；意图只在“首次有效入口”设置一次。
+    // 绝不能在去重 return 前设置意图——否则被去重的重复入口会在 tick 已把 gAltTarget 改成新目标后，
+    // 反推出相反意图覆盖，导致时间“缩一点又回弹”。
+    if (gMusicTouchKickAt > 0.0 && now - gMusicTouchKickAt < 0.10) return;
+    gMusicTouchKickAt = now;
+    gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
+    if (!isControl) {
         // 以当前时间 compact 目标为基准取反：gAltTarget==1（当前/正在进入 compact）→ 点击应收起(0)；
         // gAltTarget==0（大时间/正在退出）→ 点击应展开(1)。动画中途 gAltTarget 已是新目标，连点也正确。
         gTapIntent = (gAltTarget == 1) ? 0 : 1;
         gTapIntentAt = now;
+        gTapIntentConfirmFrames = 0;
     }
-    if (gMusicTouchKickAt > 0.0 && now - gMusicTouchKickAt < 0.10) return;
-    gMusicTouchKickAt = now;
-    gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
     writeLog([NSString stringWithFormat:
         @"[MUSIC-TOUCH] %@ 音乐卡触摸唤醒（hit=%@ control=%d intent=%ld target=%ld）",
         src, NSStringFromClass(hit.class) ?: @"-", isControl, (long)gTapIntent, (long)gAltTarget]);
@@ -4854,6 +4878,10 @@ static void BTShrinkReset(void) {
     gMusicActivityMode = -1; gMusicActivityModeAt = 0;
     gMusicMediaLayout = -1; gMusicMediaLayoutAt = 0;
     gMusicInteractionAt = 0;
+    // 160：锁屏消失/解锁复位时一并清掉点击预判，避免残留意图在再锁屏后误覆盖几何判定
+    gTapIntent = -1;
+    gTapIntentAt = 0;
+    gTapIntentConfirmFrames = 0;
     gMusicExpandLastLog = 0; gMusicStructDumpAt = 0;
     gMusicBigContentView = nil; gMusicBigContentW = 0; gMusicBigContentH = 0; gMusicBigContentAt = 0;
     // v39 MRU/上层状态复位（保留 compact 基线，避免下次重新把首个值误判为展开）
