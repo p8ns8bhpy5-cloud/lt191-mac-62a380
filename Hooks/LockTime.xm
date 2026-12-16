@@ -103,6 +103,8 @@ static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
 static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
 static void layoutDateWeekViews(CGFloat containerW);
+// 153：compact 态下 refreshTexts 重置日期布局后，按当前进度重放日期/星期滑动位置（定义在 BTAlt 区）
+static void BTAltReapplyDateWeek(void);
 static NSString *BTCompactDateString(void);    // 内置 compact 横排中文日期（M月d日 周X）
 
 // 解析一段 “FFFFFF,100” 颜色文本（逗号前六位十六进制，# 可省略；逗号后透明度 0-100，可省略默认 100）。
@@ -783,12 +785,13 @@ static NSTimeInterval gFullscreenLostAt = 0;         // 全屏模态视图最近
 // 实现：每帧先 BTApplyTimeLayout(axis,topY) 重建该轴标准布局（其内部会把 transform 复位 identity），
 //       再用“围绕标准 label center 缩放 + 动态 translation”把当前轴下的字形中心精确送到插值目标点；
 //       center 始终保持标准值不动，所有位移都在 transform 里，数学可预测、无跳变。
-// gAltTimeLabel 仅作隐藏的“compact 时间标尺”：用内置 iOS27 系统字体测时间部分的目标 center/字宽，全程 hidden。
-// gCompactDateLabel 是真实显示的日期 label（系统字体，随动画淡入到时间右侧，组成顶部一排）。
-// 目标不再绑定时间1的任何设置（位置/字号/字体全部内置，颜色跟随时间2 gBTColor）。
+// 153 起：compact 横排不再自带日期，直接驱动“设置项里的日期/星期” gDateLabel/gWeekLabel——
+// 读它们的真实位置(Y)与字号(pointSize)，时间缩到日期左侧，整排水平居中，日期/星期用 center 平滑右移让位，
+// 退出时滑回用户设置的原始位置（不再淡入淡出，避免切换不丝滑）。
+// gAltTimeLabel 仅作隐藏的时间标尺（日期总开关关闭的兜底路径才用）；gCompactDateLabel 同样仅兜底，正常不显示。
 // 仅音乐大封面(bigArt/musicExpanded)触发；全屏通知模态/上滑碰撞仍走原 HGHT 轴回缩。
-static UILabel       *gAltTimeLabel = nil;  // 隐藏标尺：compact 时间部分 center/字宽来源，不显示
-static UILabel       *gCompactDateLabel = nil; // 真实显示：compact 横排日期（M月d日 周X）
+static UILabel       *gAltTimeLabel = nil;  // 隐藏标尺：兜底路径测宽，不显示
+static UILabel       *gCompactDateLabel = nil; // 仅日期总开关关闭时的兜底内置日期，正常隐藏
 static NSInteger      gAltTarget = 0;       // 目标态：0=时间2正常 1=缩到 compact 横排
 static BOOL           gAltAnimating = NO;   // 是否有进行中的形变动画（可中断）
 static NSTimeInterval gAltAnimStart = 0;
@@ -798,21 +801,33 @@ static CGFloat        gAltFromAxis = 0.0, gAltToAxis = 0.0;
 static CGPoint        gAltFromG, gAltToG;
 static CGFloat        gAltFromS = 1.0, gAltToS = 1.0;
 // 静态几何（每次启动动画时按当前文本/配置重算一次）
-static CGPoint        gAltG1;               // compact 横排“时间部分”目标 ink 中心（=隐藏时间标尺中心）
-static CGFloat        gAltG1DeltaY = 0.0;   // 标尺 ink 中心相对 frame center 的垂直补偿 δ
+static CGPoint        gAltG1;               // compact 横排“时间部分”目标 ink 中心
+static CGFloat        gAltG1DeltaY = 0.0;   // 时间 ink 中心相对 frame center 的垂直补偿 δ
 static CGPoint        gAltGBase;            // 完整 baseAxis 拉长态字形中心（退出动画终点）
-static CGFloat        gAltSEnd = 0.2;       // 终点等比缩放（时间1字宽 / axis100 字宽）
+static CGFloat        gAltSEnd = 0.2;       // 终点等比缩放（=日期字号 / 时间2绘制字号）
 static CGFloat        gAltW100 = 0.0;       // axis=100 时时间2字形宽度（HGHT 不影响宽度，≈baseAxis 宽）
 // 当前呈现状态缓存（供动画中途反向时 capture 视觉起点）
 static CGFloat        gAltCurAxis = 0.0, gAltCurS = 1.0;
 static CGPoint        gAltCurVisualG;
-static CGFloat        gAltFromDateAlpha = 0.0;  // 本次动画起点日期 label alpha（支持中途反向平滑）
-// 内置 iOS27 compact 横排规格（iPhone13 逻辑 320x693 实测校准；不读时间1设置）
-// 整行居中于屏幕顶部、状态栏下方；时间 semibold 略大、日期 medium 略小，时间在左、日期在右。
-static const CGFloat  kBTCompactCenterY = 72.0;  // 横排字形 ink 中心 y（顶部）
-static const CGFloat  kBTCompactTimeSize = 17.0; // 时间标尺字号（系统 semibold）
-static const CGFloat  kBTCompactDateSize = 16.0; // 日期字号（系统 medium）
-static const CGFloat  kBTCompactGap = 18.0;      // 时间与日期之间的水平间距
+static CGFloat        gAltFromDateAlpha = 0.0;  // 兜底路径：本次动画起点内置日期 alpha
+// 153：设置项日期/星期滑动让位几何
+static BOOL           gAltUseRealDate = NO;  // YES=用 gDateLabel/gWeekLabel 真实 label；NO=日期开关关闭走内置兜底
+static CGPoint        gAltDateOrig, gAltWeekOrig;   // 用户设置的原始 center（按配置复刻，退出终点）
+static CGPoint        gAltDateTo, gAltWeekTo;       // compact 横排目标 center
+static CGPoint        gAltDateFrom, gAltWeekFrom;   // 本次动画起点 center（中途反向 capture 当前视觉）
+static CGPoint        gAltLunarOrig, gAltLunarTo, gAltLunarFrom; // 农历（若开启）跟随日期滑动
+static CGFloat        gAltCurE = 0.0;              // 当前动画 ease 进度（供 refreshTexts 重放日期位置）
+static CGFloat        gAltDateDeltaY = 0.0, gAltWeekDeltaY = 0.0; // 日期/星期 ink 中心相对 center 的 δ
+static CGFloat        gAltDateSize = 18.0;         // 日期实际 pointSize（时间缩放对齐用）
+// 内置兜底规格（仅日期总开关关闭时使用；正常路径的位置/字号全部读设置项）
+static const CGFloat  kBTCompactCenterY = 72.0;  // 兜底横排字形 ink 中心 y
+static const CGFloat  kBTCompactTimeSize = 17.0; // 兜底时间标尺字号
+static const CGFloat  kBTCompactDateSize = 16.0; // 兜底内置日期字号
+static const CGFloat  kBTCompactGap = 18.0;      // 兜底时间-日期间距
+// 153 正常路径：时间与日期的间距（iOS27 风格，不挨着），按日期字号比例并 clamp
+static const CGFloat  kBTCompactGapTDRatio = 0.72; // 时间-日期 gap = 日期字号 × 0.72（18pt→13pt）
+static const CGFloat  kBTCompactGapTDMin = 10.0;   // 时间-日期 gap 下限
+static const CGFloat  kBTCompactGapDWDefault = 6.0; // 日期-星期原始间距异常时的默认值
 
 // ===== v37：音乐大封面/长看展开的多信号确定性检测（真机 BigTime(8).log 驱动）=====
 // v36 教训：点音乐封面在 iOS17 走“锁屏内联长看/远程场景宿主”，并不出现 CSFullscreenNotificationView；
@@ -1229,6 +1244,8 @@ static void refreshTexts(void) {
         }
     }
     layoutDateWeekViews(0);   // 文字更新后按右缘重新布局（修复英文/中文切换错位）
+    // 153：compact 横排态下上面会把日期/星期重置回用户原位，立即按当前进度/终点重放滑动位置，避免分钟刷新闪回
+    BTAltReapplyDateWeek();
     if (gCustomLabel) {
         gCustomLabel.text = gCustomText;
         gCustomLabel.hidden = (gCustomText.length == 0);
@@ -3171,6 +3188,61 @@ static CGFloat BTAltInkCenterDeltaY(UILabel *lab) {
     return (-lh / 2.0 + asc) - (maxY + minY) / 2.0;
 }
 
+// 153：按配置变量复刻 placeRightAligned/placeCentered 算出的原始 center（不读 label 当前位置，
+// 这样 compact 态下 MeasureGeometry 也能算出退出终点与原始间距，不受已滑动 center 影响）。
+static CGPoint BTAltDateOrigCenter(CGFloat textW) {
+    // placeRightAligned(gDateLabel, gDateX, gDateY, gDateS+10)：右缘=gDateX，top=gDateY
+    return CGPointMake(gDateX - textW / 2.0, gDateY + (gDateS + 10.0) / 2.0);
+}
+static CGPoint BTAltWeekOrigCenter(CGFloat textW) {
+    // placeCentered(gWeekLabel, gWeekX, gWeekY, gWeekS+10)：center=(gWeekX, gWeekY+(gWeekS+10)/2)
+    return CGPointMake(gWeekX, gWeekY + (gWeekS + 10.0) / 2.0);
+}
+
+// 按 ease 进度 e 平滑移动日期/星期/农历；真实 label 滑动，不做 alpha 交叉。
+// 终点随当前动画方向选择：ENTER(target=1)滑向 compact 横排位 gAltDateTo；
+// EXIT(target=0)滑回用户原始位 gAltDateOrig。绝不能固定用 gAltDateTo——EXIT 时 MeasureGeometry
+// 会把它重算成 compact 位，那样日期退出全程不动、末帧才被 layoutDateWeekViews 硬拉回（跳变）。
+// 起点 gAltDateFrom 由 StartAnim 从“当前真实 center”capture，故动画中途反向也从当前位置平滑继续。
+static void BTAltApplyDateWeek(CGFloat e) {
+    BOOL toCompact = (gAltTarget == 1);
+    CGPoint dTo = toCompact ? gAltDateTo : gAltDateOrig;
+    CGPoint wTo = toCompact ? gAltWeekTo : gAltWeekOrig;
+    CGPoint lTo = toCompact ? gAltLunarTo : gAltLunarOrig;
+    if (gDateLabel) {
+        gDateLabel.center = CGPointMake(
+            gAltDateFrom.x + (dTo.x - gAltDateFrom.x) * e,
+            gAltDateFrom.y + (dTo.y - gAltDateFrom.y) * e);
+        gDateLabel.alpha = 1.0;
+    }
+    if (gWeekLabel) {
+        gWeekLabel.center = CGPointMake(
+            gAltWeekFrom.x + (wTo.x - gAltWeekFrom.x) * e,
+            gAltWeekFrom.y + (wTo.y - gAltWeekFrom.y) * e);
+        gWeekLabel.alpha = 1.0;
+    }
+    // 农历（若开启）：与日期同模型插值，垂直留在自己的 Y（默认在日期下方），中途反向也无缝
+    if (gLunarLabel && gLunarEnabled) {
+        gLunarLabel.center = CGPointMake(
+            gAltLunarFrom.x + (lTo.x - gAltLunarFrom.x) * e,
+            gAltLunarFrom.y + (lTo.y - gAltLunarFrom.y) * e);
+        gLunarLabel.alpha = 1.0;
+    }
+}
+
+// refreshTexts 调 layoutDateWeekViews 后，compact 态会把日期/星期重置回用户原位，
+// 这里按当前动画进度/稳定终点立即重放，避免每分钟刷新时闪回。
+static void BTAltReapplyDateWeek(void) {
+    if (!gAltUseRealDate) return;
+    if (gAltAnimating) {
+        BTAltApplyDateWeek(gAltCurE);
+    } else if (gAltTarget == 1) {
+        if (gDateLabel) gDateLabel.center = gAltDateTo;
+        if (gWeekLabel) gWeekLabel.center = gAltWeekTo;
+        if (gLunarLabel && gLunarEnabled) gLunarLabel.center = gAltLunarTo;
+    }
+}
+
 // 内置 compact 横排日期：中文「M月d日 周X」（与用户参考图一致；不含年份/农历，避免与系统日期重复）。
 // NSCalendar weekday：周日=1 … 周六=7，数组下标 weekday-1。
 static NSString *BTCompactDateString(void) {
@@ -3254,6 +3326,8 @@ static void BTAltReset(void) {
     gAltTarget = 0;
     gAltAnimating = NO;
     gAltAnimStart = 0;
+    gAltCurE = 0.0;
+    gAltUseRealDate = NO;
     gAltCurAxis = 0.0;
     gAltCurS = 1.0;
     gAltFromDateAlpha = 0.0;
@@ -3273,67 +3347,136 @@ static void BTAltReset(void) {
         gHourLabel.alpha = 1.0;
         gHourLabel.hidden = NO;
     }
-    // 复位被 compact 交叉淡化的自定义日期/星期/农历 alpha（只改 alpha，hidden 由各自开关逻辑管理）
+    // 复位被 compact 滑动/淡化的自定义日期/星期/农历：alpha 恢复 + 按用户配置重建原始 frame/center
+    // （153 真实日期路径会把 center 滑到横排位，必须在这里归位，否则切时间1/关闭后日期停在中间）
     if (gDateLabel) gDateLabel.alpha = 1.0;
     if (gWeekLabel) gWeekLabel.alpha = 1.0;
     if (gLunarLabel) gLunarLabel.alpha = 1.0;
+    layoutDateWeekViews(0);
     // 恢复 compact 临时隐藏的系统原生日期容器（若有）
     BTCompactSetNativeDateHidden(NO);
 }
 
 // 计算静态目标几何（不改变 gHourLabel 渲染）：
-//  横排 = [时间标尺 wT][gap][日期 wD]，整体水平居中于 containerW，两者字形 ink 中心统一在 kBTCompactCenterY；
-//  G1=时间部分 ink 中心（gHourLabel 形变终点）；GBase=完整 baseAxis 拉长态字形中心（退出动画终点）；
-//  gAltSEnd=按“时间标尺宽 wT / axis100 字宽 w100”的等比缩放比。
+//  正常路径(日期开关开)：横排=[时间][gap][日期][gapDW][星期]，整体水平居中；垂直基准=用户日期 ink 中心；
+//    时间缩放比 sEnd=日期 pointSize / 时间2绘制字号 gBTSize（字号对齐，不再比日期大）；日期/星期滑到目标 center。
+//  兜底路径(日期开关关)：沿用内置 gCompactDateLabel（152 行为）。
+//  G1=时间 ink 中心终点；GBase=完整 baseAxis 拉长态字形中心（退出终点）。
 static void BTAltMeasureGeometry(void) {
-    if (!gHourLabel || !gAltTimeLabel || !gCompactDateLabel) return;
+    if (!gHourLabel || !gAltTimeLabel) return;
     gAltTimeLabel.text = gHourLabel.text ?: @"";
-    gCompactDateLabel.text = BTCompactDateString();
-    gCompactDateLabel.textColor = gBTColor ?: [UIColor whiteColor];
 
     CGFloat containerW = gContainer.bounds.size.width > 0.0 ? gContainer.bounds.size.width
                                                              : [UIScreen mainScreen].bounds.size.width;
     CGFloat centerX = containerW / 2.0;
-    CGFloat cy = kBTCompactCenterY;
 
-    // ① 测量时间/日期文本宽度（CTLine 排版宽度，与缩放比计算自洽）
-    CGFloat wT = BTAltTextWidth(gAltTimeLabel.font, gAltTimeLabel.text);
-    CGFloat wD = BTAltTextWidth(gCompactDateLabel.font, gCompactDateLabel.text);
-    if (wT <= 1.0) wT = kBTCompactTimeSize * 2.6;   // 兜底：约 4 个数字宽
-    if (wD <= 1.0) wD = kBTCompactDateSize * 6.2;   // 兜底：约 7 个字符宽
-
-    // ② 横排整体居中：时间在左、日期在右，间距 kBTCompactGap
-    CGFloat totalW = wT + kBTCompactGap + wD;
-    CGFloat timeCX = centerX - totalW / 2.0 + wT / 2.0;
-    CGFloat dateCX = centerX + totalW / 2.0 - wD / 2.0;
-
-    // ③ 先按名义中心 cy 设 frame，再用 CTFont 实测 ink δ 修正 frame center，
-    //    使时间与日期的“字形 ink 中心”精确落在同一水平线 cy（UILabel 行盒居中会带来数 pt 偏差）。
-    CGFloat hT = gAltTimeLabel.font.lineHeight + 4.0;
-    CGFloat hD = gCompactDateLabel.font.lineHeight + 4.0;
-    gAltTimeLabel.frame = CGRectMake(timeCX - wT / 2.0, cy - hT / 2.0, wT, hT);
-    // 日期 frame 宽度留少量余量，避免 UILabel 实际排版与 CTLine 宽度差导致尾字截断
-    gCompactDateLabel.frame = CGRectMake(dateCX - (wD + 6.0) / 2.0, cy - hD / 2.0, wD + 6.0, hD);
-    CGFloat dT = BTAltInkCenterDeltaY(gAltTimeLabel);
-    CGFloat dD = BTAltInkCenterDeltaY(gCompactDateLabel);
-    gAltTimeLabel.center = CGPointMake(timeCX, cy - dT);
-    gCompactDateLabel.center = CGPointMake(dateCX, cy - dD);
-
-    // ④ gHourLabel 形变终点：时间部分 ink 中心 (timeCX, cy)
-    gAltG1DeltaY = dT;
-    gAltG1 = CGPointMake(timeCX, cy);
-
-    // ⑤ 终点等比缩放：HGHT 轴只改高度不改宽度，令缩放后时间宽度精确等于标尺 wT。
+    // axis=100 时时间2字形宽度（HGHT 轴不影响宽度，实测稳定）
     CGFloat w100 = BTAltTextWidth(gHourLabel.font, gHourLabel.text);
     gAltW100 = w100;
-    if (w100 > 1.0 && wT > 1.0) {
-        gAltSEnd = MAX(0.05, MIN(1.0, wT / w100));
+
+    // 是否能用设置项真实日期/星期（日期总开关开启且 label 有文本）
+    BOOL useReal = (gDateWeekEnabled && gDateLabel && gWeekLabel &&
+                    gDateLabel.text.length > 0 && gWeekLabel.text.length > 0);
+    gAltUseRealDate = useReal;
+
+    CGFloat cy = kBTCompactCenterY;
+    CGFloat timeCX = centerX;
+
+    if (useReal) {
+        // ===== 正常路径：设置项日期/星期（用户可移动位置、可调字号）=====
+        UIFont *df = gDateLabel.font ?: gDateFont;
+        UIFont *wf = gWeekLabel.font ?: gWeekFont;
+        CGFloat dateSize = (df && df.pointSize > 0.0) ? df.pointSize : gDateS;
+        CGFloat weekSize = (wf && wf.pointSize > 0.0) ? wf.pointSize : gWeekS;
+        gAltDateSize = dateSize;
+
+        // 文本宽度：日期右对齐 label 的 frame 宽即文本宽（sizeToFit 后准确，center 平移不改 width）；
+        // 星期 placeCentered 的 frame 宽=整行，必须用字体测量文本宽。
+        CGFloat wD = gDateLabel.frame.size.width;
+        if (wD <= 1.0) wD = BTAltTextWidth(df, gDateLabel.text);
+        CGFloat wW = BTAltTextWidth(wf, gWeekLabel.text);
+        if (wW <= 1.0) wW = weekSize * 2.2;
+
+        // ink 中心相对 frame center 的垂直补偿（自定义字体可能数 pt）
+        gAltDateDeltaY = BTAltInkCenterDeltaY(gDateLabel);
+        gAltWeekDeltaY = BTAltInkCenterDeltaY(gWeekLabel);
+
+        // 用户原始 center（按配置复刻，compact 态下也稳定，不受已滑动 center 影响）
+        gAltDateOrig = BTAltDateOrigCenter(wD);
+        gAltWeekOrig = BTAltWeekOrigCenter(wW);
+
+        // 垂直基准：日期 ink 中心（跟随用户设置的日期 Y，而非固定 72）
+        cy = gAltDateOrig.y + gAltDateDeltaY;
+
+        // 时间缩放：gHourLabel 以 gBTSize 绘制，缩放 s 后等效 pointSize=gBTSize*s，令其=日期 pointSize
+        CGFloat btSize = gBTSize > 0.0 ? gBTSize : 100.0;
+        gAltSEnd = MAX(0.05, MIN(1.0, dateSize / btSize));
+        CGFloat wT = w100 * gAltSEnd;
+        if (wT <= 1.0) wT = dateSize * 2.6;
+
+        // 时间-日期 gap：iOS27 风格“不挨着”，按日期字号比例并 clamp；
+        // 日期-星期 gap：优先沿用用户原始边缘间距（星期左缘 - 日期右缘 gDateX），异常时用默认值
+        CGFloat gapTD = MAX(kBTCompactGapTDMin, dateSize * kBTCompactGapTDRatio);
+        CGFloat weekLeft = gWeekX - wW / 2.0;
+        CGFloat gapDW = weekLeft - gDateX;
+        if (gapDW < 2.0) gapDW = kBTCompactGapDWDefault;
+        gapDW = MAX(2.0, MIN(40.0, gapDW));
+
+        // 整排水平居中：[时间][gapTD][日期][gapDW][星期]
+        CGFloat totalW = wT + gapTD + wD + gapDW + wW;
+        CGFloat left = centerX - totalW / 2.0;
+        timeCX = left + wT / 2.0;
+        CGFloat dateCX = left + wT + gapTD + wD / 2.0;
+        CGFloat weekCX = left + wT + gapTD + wD + gapDW + wW / 2.0;
+
+        // 时间 ink 中心终点；日期/星期 center 终点（令其 ink 中心落在同一 cy）
+        gAltG1 = CGPointMake(timeCX, cy);
+        gAltG1DeltaY = 0.0;
+        gAltDateTo = CGPointMake(dateCX, cy - gAltDateDeltaY);
+        gAltWeekTo = CGPointMake(weekCX, cy - gAltWeekDeltaY);
+
+        // 农历（若开启）：原始 center + 跟随日期的总水平位移，垂直留在自己的 Y
+        if (gLunarLabel && gLunarEnabled) {
+            CGFloat wL = gLunarLabel.frame.size.width;
+            if (wL <= 1.0) wL = BTAltTextWidth(gLunarLabel.font, gLunarLabel.text);
+            gAltLunarOrig = CGPointMake(gLunarX - wL / 2.0, gLunarY + (gLunarS + 10.0) / 2.0);
+            gAltLunarTo = CGPointMake(gAltLunarOrig.x + (gAltDateTo.x - gAltDateOrig.x), gAltLunarOrig.y);
+        }
     } else {
-        gAltSEnd = 0.2;
+        // ===== 兜底路径：日期总开关关闭，用内置 gCompactDateLabel（152 行为）=====
+        if (!gCompactDateLabel) {
+            gAltSEnd = 0.2;
+            gAltG1 = CGPointMake(centerX, cy);
+            CGFloat pad0 = gBTSize * 0.04;
+            CGFloat baseH0 = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : gBTSize * 3.0;
+            gAltGBase = CGPointMake(centerX, gBTBaseTopY + pad0 + baseH0 / 2.0);
+            return;
+        }
+        gCompactDateLabel.text = BTCompactDateString();
+        gCompactDateLabel.textColor = gBTColor ?: [UIColor whiteColor];
+        CGFloat wT0 = BTAltTextWidth(gAltTimeLabel.font, gAltTimeLabel.text);
+        CGFloat wD0 = BTAltTextWidth(gCompactDateLabel.font, gCompactDateLabel.text);
+        if (wT0 <= 1.0) wT0 = kBTCompactTimeSize * 2.6;
+        if (wD0 <= 1.0) wD0 = kBTCompactDateSize * 6.2;
+        CGFloat totalW = wT0 + kBTCompactGap + wD0;
+        timeCX = centerX - totalW / 2.0 + wT0 / 2.0;
+        CGFloat dateCX = centerX + totalW / 2.0 - wD0 / 2.0;
+        CGFloat hT = gAltTimeLabel.font.lineHeight + 4.0;
+        CGFloat hD = gCompactDateLabel.font.lineHeight + 4.0;
+        gAltTimeLabel.frame = CGRectMake(timeCX - wT0 / 2.0, cy - hT / 2.0, wT0, hT);
+        gCompactDateLabel.frame = CGRectMake(dateCX - (wD0 + 6.0) / 2.0, cy - hD / 2.0, wD0 + 6.0, hD);
+        CGFloat dT = BTAltInkCenterDeltaY(gAltTimeLabel);
+        CGFloat dD = BTAltInkCenterDeltaY(gCompactDateLabel);
+        gAltTimeLabel.center = CGPointMake(timeCX, cy - dT);
+        gCompactDateLabel.center = CGPointMake(dateCX, cy - dD);
+        gAltG1DeltaY = dT;
+        gAltG1 = CGPointMake(timeCX, cy);
+        if (w100 > 1.0 && wT0 > 1.0) gAltSEnd = MAX(0.05, MIN(1.0, wT0 / w100));
+        else gAltSEnd = 0.2;
     }
 
-    // ⑥ 完整 baseAxis 拉长态字形中心 GBase（退出动画恢复终点）。
-    //    标准布局顶部恒定 gBTBaseTopY，绝不能读带 transform 的 frame.minY（150 教训：会偏约 118pt）。
+    // 完整 baseAxis 拉长态字形中心 GBase（退出动画恢复终点）。
+    // 标准布局顶部恒定 gBTBaseTopY，绝不能读带 transform 的 frame.minY（150 教训：会偏约 118pt）。
     CGFloat pad = gBTSize * 0.04;
     CGFloat labelTop = gBTBaseTopY;
     CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
@@ -3361,10 +3504,10 @@ static CGPoint BTAltStandardG(CGFloat axis) {
 //  · 从稳定态启动：gHourLabel 是标准布局(transform=identity)，按当前真实渲染轴实时计算。
 // 因此任意时刻点按封面、动画中途来回切换都不会跳变。
 static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
-    if (!gHourLabel || !gAltTimeLabel || !gCompactDateLabel) return;
+    if (!gHourLabel || !gAltTimeLabel) return;
     BTAltMeasureGeometry();
 
-    // capture 当前真实视觉态。不能只看 gAltAnimating：进入动画完成后的“稳定避让态”
+    // capture 时间当前真实视觉态。不能只看 gAltAnimating：进入动画完成后的“稳定避让态”
     // animating=NO 但 transform 仍是终点形变（非 identity），此时收起封面也必须从该视觉态
     // 无缝起步。故以 layer.transform 是否 identity 为准：非 identity 说明当前正处于 alt 形变
     // （动画中或稳定避让），用上一帧/终点缓存；identity 说明是标准时间2布局，实时计算。
@@ -3383,8 +3526,16 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     gAltFromAxis = fromAxis;
     gAltFromS = fromS;
     gAltFromG = fromG;
-    // 日期 alpha 也 capture，保证动画中途反向时从当前透明度平滑过渡，不跳变
-    gAltFromDateAlpha = gCompactDateLabel.alpha;
+
+    // 153：capture 日期/星期当前视觉 center（动画中途反向时从当前位置平滑继续，不跳变）；
+    // 正常路径驱动真实 label 滑动，兜底路径才用内置日期 alpha。
+    if (gAltUseRealDate) {
+        gAltDateFrom = gDateLabel ? gDateLabel.center : gAltDateTo;
+        gAltWeekFrom = gWeekLabel ? gWeekLabel.center : gAltWeekTo;
+        if (gLunarLabel && gLunarEnabled) gAltLunarFrom = gLunarLabel.center;
+    } else {
+        gAltFromDateAlpha = gCompactDateLabel.alpha;
+    }
 
     if (toTarget == 1) {
         gAltToAxis = gShrinkHeight;
@@ -3392,20 +3543,33 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
         gAltToS = gAltSEnd;
         // 日期总开关关闭时系统原生日期仍可见，compact 横排会与之重叠：进入时临时隐藏其容器
         if (!gDateWeekEnabled) BTCompactSetNativeDateHidden(YES);
-        writeLog([NSString stringWithFormat:
-            @"[ALT-SWITCH] ENTER 时间2连续缩到compact横排 fromAxis=%.0f fromG=%@ toTimeG=%@ dateG=%@ sEnd=%.3f w100=%.1f wT=%.1f wD=%.1f cy=%.0f gap=%.0f",
-            fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
-            NSStringFromCGPoint(gCompactDateLabel.center),
-            gAltSEnd, gAltW100, gAltTimeLabel.frame.size.width,
-            gCompactDateLabel.frame.size.width, kBTCompactCenterY, kBTCompactGap]);
+        if (gAltUseRealDate) {
+            writeLog([NSString stringWithFormat:
+                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(设置项日期) fromAxis=%.0f fromG=%@ toTimeG=%@ dateTo=%@ weekTo=%@ dateSize=%.1f sEnd=%.3f w100=%.1f cy=%.1f",
+                fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
+                NSStringFromCGPoint(gAltDateTo), NSStringFromCGPoint(gAltWeekTo),
+                gAltDateSize, gAltSEnd, gAltW100, gAltG1.y]);
+        } else {
+            writeLog([NSString stringWithFormat:
+                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(内置兜底) fromAxis=%.0f fromG=%@ toTimeG=%@ dateG=%@ sEnd=%.3f w100=%.1f",
+                fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
+                NSStringFromCGPoint(gCompactDateLabel.center), gAltSEnd, gAltW100]);
+        }
     } else {
         gAltToAxis = gBTBaseAxis;
         gAltToG = gAltGBase;
         gAltToS = 1.0;
-        writeLog([NSString stringWithFormat:
-            @"[ALT-SWITCH] EXIT compact横排→时间2 fromAxis=%.0f fromG=%@ toG=%@ dateAlpha=%.2f",
-            fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase),
-            gCompactDateLabel.alpha]);
+        if (gAltUseRealDate) {
+            writeLog([NSString stringWithFormat:
+                @"[ALT-SWITCH] EXIT compact横排→时间2(设置项日期) fromAxis=%.0f fromG=%@ toG=%@ dateFrom=%@ weekFrom=%@",
+                fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase),
+                NSStringFromCGPoint(gAltDateFrom), NSStringFromCGPoint(gAltWeekFrom)]);
+        } else {
+            writeLog([NSString stringWithFormat:
+                @"[ALT-SWITCH] EXIT compact横排→时间2(内置兜底) fromAxis=%.0f fromG=%@ toG=%@ dateAlpha=%.2f",
+                fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase),
+                gCompactDateLabel.alpha]);
+        }
     }
 
     gAltTarget = toTarget;
@@ -3417,8 +3581,9 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
 // 按本次动画进度 t(0=from,1=to) 驱动 gHourLabel 单 label 连续形变：
 // ① HGHT 轴回缩/恢复（真实字体形变）② 等比缩放 ③ 平移到目标位置，终点字形与时间1重合。
 static void BTAltApply(CGFloat t) {
-    if (!gHourLabel || !gAltTimeLabel || !gCompactDateLabel) return;
+    if (!gHourLabel || !gAltTimeLabel) return;
     CGFloat e = BTAltEaseOut(t);
+    gAltCurE = e;
 
     // ① 轴插值并重建该轴标准布局（内部先把 layer.affineTransform 复位 identity，再设标准 frame）
     CGFloat axis = gAltFromAxis + (gAltToAxis - gAltFromAxis) * e;
@@ -3466,19 +3631,27 @@ static void BTAltApply(CGFloat t) {
     // 隐藏标尺始终不显示
     gAltTimeLabel.hidden = YES;
 
-    // 日期 label 随本次动画进度淡入(进入 0→1)/淡出(退出 1→0)；起点 alpha 已在 StartAnim capture，
-    // 故动画中途反向也从当前透明度平滑过渡，不会跳变。
-    CGFloat toDateAlpha = (gAltTarget == 1) ? 1.0 : 0.0;
-    CGFloat da = gAltFromDateAlpha + (toDateAlpha - gAltFromDateAlpha) * e;
-    gCompactDateLabel.alpha = da;
-    gCompactDateLabel.hidden = (da <= 0.01);
-
-    // 旧自定义日期/星期/农历与 compact 日期镜像交叉淡化（da↑ 旧日期 alpha↓），避免两排日期重叠；
-    // 只改 alpha 不碰 hidden：原本因子开关关闭而 hidden 的 label 保持隐藏，不会被误显示。
-    CGFloat oldDateA = 1.0 - da;
-    if (gDateLabel) gDateLabel.alpha = oldDateA;
-    if (gWeekLabel) gWeekLabel.alpha = oldDateA;
-    if (gLunarLabel) gLunarLabel.alpha = oldDateA;
+    // 日期/星期：153 正常路径直接滑动真实 label 让位（不淡入淡出，更丝滑）；
+    // 兜底路径（日期总开关关闭）才用内置 gCompactDateLabel 淡入 + 旧日期交叉淡化。
+    if (gAltUseRealDate) {
+        BTAltApplyDateWeek(e);
+        if (gCompactDateLabel) {
+            gCompactDateLabel.hidden = YES;
+            gCompactDateLabel.alpha = 0.0;
+        }
+    } else {
+        CGFloat toDateAlpha = (gAltTarget == 1) ? 1.0 : 0.0;
+        CGFloat da = gAltFromDateAlpha + (toDateAlpha - gAltFromDateAlpha) * e;
+        if (gCompactDateLabel) {
+            gCompactDateLabel.alpha = da;
+            gCompactDateLabel.hidden = (da <= 0.01);
+        }
+        // 只改 alpha 不碰 hidden：原本因子开关关闭而 hidden 的 label 保持隐藏，不会被误显示。
+        CGFloat oldDateA = 1.0 - da;
+        if (gDateLabel) gDateLabel.alpha = oldDateA;
+        if (gWeekLabel) gWeekLabel.alpha = oldDateA;
+        if (gLunarLabel) gLunarLabel.alpha = oldDateA;
+    }
 }
 
 // 每帧推进；wantAlt=当前是否处于音乐大封面态（bigArt || musicExpanded）
@@ -3506,17 +3679,30 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
         if (t >= 1.0) {
             gAltAnimating = NO;
             if (gAltTarget == 1) {
-                // 稳定 compact 态：日期完全显示
-                gCompactDateLabel.alpha = 1.0;
-                gCompactDateLabel.hidden = NO;
-                CGAffineTransform etf = gHourLabel.transform;
-                writeLog([NSString stringWithFormat:
-                    @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排 timeG=%@ dateG=%@ δ=%.2f sEnd=%.3f "
-                     "hourCenter=%@ hourFrame=%@ tf=(a=%.3f,d=%.3f,tx=%.2f,ty=%.2f)",
-                    NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gCompactDateLabel.center),
-                    gAltG1DeltaY, gAltSEnd,
-                    NSStringFromCGPoint(gHourLabel.center), NSStringFromCGRect(gHourLabel.frame),
-                    etf.a, etf.d, etf.tx, etf.ty]);
+                if (gAltUseRealDate) {
+                    // 双保险：日期/星期精确落到横排目标位（末帧 BTAltApply 已设，这里防 refreshTexts 等重置）
+                    if (gDateLabel) gDateLabel.center = gAltDateTo;
+                    if (gWeekLabel) gWeekLabel.center = gAltWeekTo;
+                    if (gLunarLabel && gLunarEnabled) gLunarLabel.center = gAltLunarTo;
+                    if (gCompactDateLabel) { gCompactDateLabel.hidden = YES; gCompactDateLabel.alpha = 0.0; }
+                    CGAffineTransform etf = gHourLabel.transform;
+                    writeLog([NSString stringWithFormat:
+                        @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排(设置项日期) timeG=%@ dateTo=%@ weekTo=%@ "
+                         "dateSize=%.1f sEnd=%.3f hourCenter=%@ tf=(a=%.3f,d=%.3f)",
+                        NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gAltDateTo),
+                        NSStringFromCGPoint(gAltWeekTo), gAltDateSize, gAltSEnd,
+                        NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d]);
+                } else {
+                    // 兜底：内置日期完全显示
+                    gCompactDateLabel.alpha = 1.0;
+                    gCompactDateLabel.hidden = NO;
+                    CGAffineTransform etf = gHourLabel.transform;
+                    writeLog([NSString stringWithFormat:
+                        @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排(内置兜底) timeG=%@ dateG=%@ sEnd=%.3f "
+                         "hourCenter=%@ tf=(a=%.3f,d=%.3f)",
+                        NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gCompactDateLabel.center),
+                        gAltSEnd, NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d]);
+                }
             } else {
                 // 退出终点严格落到标准 baseAxis 布局：重建干净 frame 并把 transform 归零，
                 // 杜绝末帧残留 translation（GBase 已修正为标准中心，此处双保险），旧链接管零跳变。
@@ -3526,18 +3712,25 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
                 gAltCurAxis = gBTBaseAxis;
                 gAltCurS = 1.0;
                 gAltCurVisualG = gAltGBase;
-                // 日期完全隐藏
-                gCompactDateLabel.alpha = 0.0;
-                gCompactDateLabel.hidden = YES;
-                // 旧日期恢复完全不透明（hidden 状态由日期开关逻辑管理，这里只复位 alpha）
-                if (gDateLabel) gDateLabel.alpha = 1.0;
-                if (gWeekLabel) gWeekLabel.alpha = 1.0;
-                if (gLunarLabel) gLunarLabel.alpha = 1.0;
+                if (gAltUseRealDate) {
+                    // 日期/星期滑回用户设置的原始布局：用 layoutDateWeekViews 精确重建 frame/center（双保险）
+                    layoutDateWeekViews(gContainer.bounds.size.width);
+                    if (gDateLabel) gDateLabel.alpha = 1.0;
+                    if (gWeekLabel) gWeekLabel.alpha = 1.0;
+                    if (gLunarLabel) gLunarLabel.alpha = 1.0;
+                } else {
+                    // 兜底：内置日期隐藏，旧日期恢复不透明（hidden 由日期开关逻辑管理）
+                    gCompactDateLabel.alpha = 0.0;
+                    gCompactDateLabel.hidden = YES;
+                    if (gDateLabel) gDateLabel.alpha = 1.0;
+                    if (gWeekLabel) gWeekLabel.alpha = 1.0;
+                    if (gLunarLabel) gLunarLabel.alpha = 1.0;
+                }
                 // 恢复 compact 临时隐藏的系统原生日期容器
                 BTCompactSetNativeDateHidden(NO);
                 writeLog([NSString stringWithFormat:
-                    @"[ALT-SWITCH] EXIT-DONE 已恢复时间2 GBase=%@",
-                    NSStringFromCGPoint(gAltGBase)]);
+                    @"[ALT-SWITCH] EXIT-DONE 已恢复时间2 GBase=%@ realDate=%d",
+                    NSStringFromCGPoint(gAltGBase), gAltUseRealDate]);
                 // 同步旧回缩链轴状态，避免接管瞬间回跳。
                 gShrinkAxis = gBTBaseAxis;
                 gShrinkLastAppliedAxis = gBTBaseAxis;
