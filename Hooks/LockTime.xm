@@ -715,6 +715,8 @@ static const NSTimeInterval kBTRelaxDelay = 0.35;    // 卡片消失后延迟恢
 // 碰撞几何缓存（applyStyles 时按当前字号/轴实测）
 static CGFloat   gBTBaseGlyphH = 0.0;     // 基础 HGHT 下“00:00”实测字形高度（自然底部基准）
 static CGFloat   gBTMinGlyphH = 0.0;      // 最短 HGHT 下实测字形高度（挤压下限）
+static CGFloat   gBTLastGlyphH = 0.0;     // 最近一次 BTApplyTimeLayout 实测的当帧字形 ink 高（形变动画精确对齐用）
+static CGFloat   gBTLastAppliedAxis = -1.0; // 最近一次 BTApplyTimeLayout 实际应用的 HGHT 轴（进入动画无缝起点用）
 // 回缩运行时状态
 static CGFloat   gShrinkAxis = 160.0;    // 动画当前 HGHT
 static CGFloat   gShrinkTargetAxis = 160.0; // 由卡片位置连续算出的目标 HGHT
@@ -771,23 +773,35 @@ static NSTimeInterval gMediaControlsAt = 0;
 static NSTimeInterval gFullscreenLastLog = 0;
 static NSTimeInterval gFullscreenLostAt = 0;         // 全屏模态视图最近一次扫不到的时间（用于退出延迟判定）
 
-// ===== 大封面 → 切换到时间1样式的缩小动画（v1.2.0-148，用户需求）=====
-// 时间2开启时，点音乐封面展开大封面：时间不再原地把 HGHT 压到 100，而是平滑缩小并移动到
-// 时间1设置的位置、最终呈现时间1的字体/字号/颜色；封面收起（小封面/无封面）后反向动画恢复时间2。
-// 实现：gHourLabel 全程保持时间2 CoreText 渲染，只用 transform(等比缩小)+center(移动)+alpha(淡出)
-//       做 GPU 平滑过渡；另用一个时间1样式的普通 UILabel(gAltTimeLabel) 在目标位淡入接管，
-//       终点即真正的时间1样式，且不切换 gHourLabel 绘制通道、不与回缩轴逻辑冲突。
+// ===== 大封面 → 时间2连续回缩缩小到时间1位置的形变动画（v1.2.0-149，用户真机反馈定稿）=====
+// 时间2开启时，点音乐封面展开大封面：gHourLabel 同一个时间连续完成三件事——
+//   ① HGHT 轴从基础轴(默认450)回缩到最小100（拉长字形恢复正常比例，真实字体形变）；
+//   ② 整体等比缩小（按时间1字宽 / axis100 字宽实测缩放比）；
+//   ③ 平移到时间1设置的位置，终点字形与时间1几何重合，观感即“时间1是由时间2缩成的”。
+// 封面收起（小封面/无封面）后同一套公式反向恢复时间2。不做双 label 交叉淡入淡出（用户明确不要切换感）。
+// 实现：每帧先 BTApplyTimeLayout(axis,topY) 重建该轴标准布局（其内部会把 transform 复位 identity），
+//       再用“围绕标准 label center 缩放 + 动态 translation”把当前轴下的字形中心精确送到插值目标点；
+//       center 始终保持标准值不动，所有位移都在 transform 里，数学可预测、无跳变。
+// gAltTimeLabel 仅作隐藏的“时间1目标标尺”：提供精确的目标 center 与时间1字宽，全程 hidden 不显示。
 // 仅音乐大封面(bigArt/musicExpanded)触发；全屏通知模态/上滑碰撞仍走原 HGHT 轴回缩。
-static UILabel       *gAltTimeLabel = nil;
-static NSInteger      gAltTarget = 0;       // 目标态：0=时间2正常 1=避让到时间1
-static CGFloat        gAltP = 0.0;          // 当前过渡进度 0(时间2)~1(时间1)
-static CGFloat        gAltPStart = 0.0;     // 本次运动起始进度（支持动画中途反向）
+static UILabel       *gAltTimeLabel = nil;  // 隐藏标尺：时间1目标 center/字宽来源，不显示
+static NSInteger      gAltTarget = 0;       // 目标态：0=时间2正常 1=缩到时间1
+static BOOL           gAltAnimating = NO;   // 是否有进行中的形变动画（可中断）
 static NSTimeInterval gAltAnimStart = 0;
-static const NSTimeInterval kAltDur = 0.42;  // 进入/退出动画时长（秒）
-static CGPoint        gAltStartCenter;       // 时间2 起点 center
-static CGPoint        gAltTargetCenter;      // 时间1 目标 center
-static CGFloat        gAltScaleDown = 0.2;   // 时间2 缩小比例（按文字宽度比实测）
-// 时间1样式缓存（applyStyles mode2 时从 prefs 读取，供 overlay 配置；时间2不拆分，只取时钟段）
+static const NSTimeInterval kAltDur = 0.45;  // 单次形变动画时长（秒）
+// 本次动画起止状态：每次方向切换都 capture 当前真实视觉态作为 from，任意时刻反向都无缝、无跳变
+static CGFloat        gAltFromAxis = 0.0, gAltToAxis = 0.0;
+static CGPoint        gAltFromG, gAltToG;
+static CGFloat        gAltFromS = 1.0, gAltToS = 1.0;
+// 静态几何（每次启动动画时按当前文本/配置重算一次）
+static CGPoint        gAltG1;               // 时间1目标字形中心（=隐藏标尺 center）
+static CGPoint        gAltGBase;            // 完整 baseAxis 拉长态字形中心（退出动画终点）
+static CGFloat        gAltSEnd = 0.2;       // 终点等比缩放（时间1字宽 / axis100 字宽）
+static CGFloat        gAltW100 = 0.0;       // axis=100 时时间2字形宽度（HGHT 不影响宽度，≈baseAxis 宽）
+// 当前呈现状态缓存（供动画中途反向时 capture 视觉起点）
+static CGFloat        gAltCurAxis = 0.0, gAltCurS = 1.0;
+static CGPoint        gAltCurVisualG;
+// 时间1样式缓存（applyStyles mode2 时从 prefs 读取；时间2不拆分，只取时钟段）
 static CGFloat        gAltX = 100.0, gAltY = 60.0, gAltS = 18.0;
 static NSInteger      gAltW = 4;
 static UIColor       *gAltColor = nil;
@@ -1206,7 +1220,7 @@ static void refreshTexts(void) {
         gCustomLabel.hidden = (gCustomText.length == 0);
     }
     // 大封面避让到时间1时，overlay 文本跟随当前时间（进入/稳定/退出动画期间均同步，跨分钟不脱节）
-    if (gAltTimeLabel && (gAltTarget != 0 || gAltP > 0.001) && gHourLabel) {
+    if (gAltTimeLabel && (gAltTarget == 1 || gAltAnimating) && gHourLabel) {
         gAltTimeLabel.text = gHourLabel.text;
     }
 }
@@ -1960,6 +1974,7 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
 
     UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
     if (!vf) vf = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
+    gBTLastAppliedAxis = axis;   // 记录当前真实渲染轴，供大封面形变动画取无缝起点
     gHourLabel.font = vf;   // 保留，供诊断日志读取 fontName/lineHeight
     gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
     gHourLabel.textColor = gBTColor ?: [UIColor whiteColor];
@@ -1984,6 +1999,7 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
         // 复用上面已构建的 vf 实测字形顶相对 baseline（maxY），避免重复建字体
         CGFloat mn = 0.0, mx = 0.0;
         CGFloat measured = BTMeasureGlyphBounds(vf, &mn, &mx);
+        if (measured > 0.0) gBTLastGlyphH = measured;   // 缓存当帧 ink 高，供形变动画精确算字形中心
         CGFloat topRel = (measured > 0.0 && mx > 0.0) ? mx : gBTSize * 0.715;
         tl.btFont = vf;
         tl.btColor = gBTColor ?: [UIColor whiteColor];
@@ -3029,21 +3045,20 @@ static CGFloat BTShrinkComputeTargetAxis(CGFloat cardTop, UIWindow *win,
 static void BTShrinkStartAnim(void);
 
 static CGFloat BTAltEaseOut(CGFloat t) {
-    // easeOutCubic（避免依赖 pow）：前快后慢，让“缩小+移动”在动画前段快速到位，后段留给交叉淡化
+    // easeOutCubic（避免依赖 pow）：前快后慢，让“轴回缩+等比缩小+平移”前段快速到位、末段平滑落位
     CGFloat u = 1.0 - t;
     return 1.0 - u * u * u;
 }
-static CGFloat BTAltSmooth(CGFloat a, CGFloat b, CGFloat x) {
-    CGFloat t = (x - a) / (b - a);
-    t = MAX(0.0, MIN(1.0, t));
-    return t * t * (3.0 - 2.0 * t);
-}
 static CGFloat BTAltTextWidth(UIFont *font, NSString *text) {
+    // 用与 BTTimeLabel 绘制完全一致的 CTLine 排版宽度，保证缩放比与实际字形宽度自洽
     if (!font || text.length == 0) return 0.0;
-    CGRect r = [text boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
-                                 options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                              attributes:@{NSFontAttributeName: font} context:nil];
-    return r.size.width;
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:text
+                                                            attributes:@{NSFontAttributeName: font}];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!line) return 0.0;
+    CGFloat w = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CFRelease(line);
+    return w;
 }
 
 // 从 prefs 读取时间1样式（时间2避让目标）。时间2不拆分，只取时钟段。
@@ -3063,7 +3078,8 @@ static void BTAltReadStyle(NSDictionary *prefs) {
     gAltFont = tmpFont ?: @"";
 }
 
-// 懒创建 overlay 并按时间1样式配置（frame/center 与时间1 gHourLabel 完全一致）
+// 懒创建隐藏标尺并按时间1样式配置（frame/center 与时间1 gHourLabel 完全一致）。
+// 标尺全程 hidden，只用于提供精确的目标 center 与时间1字宽，不参与显示。
 static void BTAltConfigure(void) {
     if (!gContainer) return;
     if (!gAltTimeLabel) {
@@ -3080,17 +3096,16 @@ static void BTAltConfigure(void) {
     gAltTimeLabel.backgroundColor = [UIColor clearColor];
     gAltTimeLabel.text = gHourLabel.text ?: @"";
     placeCentered(gAltTimeLabel, gAltX, gAltY, gAltS + 10.0, containerW);
-    gAltTargetCenter = gAltTimeLabel.center;
-    // 交叉淡化时 overlay 必须在 gHourLabel 之上；每次配置都置顶，防止后续 addSubview 盖住
-    [gContainer bringSubviewToFront:gAltTimeLabel];
+    gAltTimeLabel.hidden = YES;
 }
 
 // 完全复位（切到时间1/关闭、锁屏消失、applyStyles 配置刷新时调用）
 static void BTAltReset(void) {
     gAltTarget = 0;
-    gAltP = 0.0;
-    gAltPStart = 0.0;
+    gAltAnimating = NO;
     gAltAnimStart = 0;
+    gAltCurAxis = 0.0;
+    gAltCurS = 1.0;
     if (gAltTimeLabel) {
         gAltTimeLabel.hidden = YES;
         gAltTimeLabel.alpha = 0.0;
@@ -3103,50 +3118,148 @@ static void BTAltReset(void) {
     }
 }
 
-// 从完全正常态(p≈0)发起进入时的一次性配置/测量；动画中途反向则复用已有几何
-static void BTAltEnsureEnterSetup(NSTimeInterval now) {
-    if (gAltP > 0.001) return;
-    if (!gHourLabel || !gContainer) return;
-    BTAltConfigure();
-    if (!gAltTimeLabel) return;
-    // 不强制重置 gHourLabel 的 HGHT 轴：动画从用户当前看到的真实渲染态平滑起步，避免一帧跳变。
-    // label frame 高度/center 只取决于 topY 与字号，与 HGHT 轴无关，故起点 center 稳定；
-    // 宽度测量对 HGHT 轴不敏感（该轴主要改变纵向高度，wdth 轴固定），scaleDown 仍准确。
-    gAltStartCenter = gHourLabel.center;
-    gAltTargetCenter = gAltTimeLabel.center;
+// 计算静态目标几何（不改变 gHourLabel 渲染）：
+//  G1=时间1标尺字形中心；GBase=完整 baseAxis 拉长态字形中心；gAltSEnd=按宽度匹配时间1的缩放比。
+static void BTAltMeasureGeometry(void) {
+    if (!gHourLabel || !gAltTimeLabel) return;
     gAltTimeLabel.text = gHourLabel.text ?: @"";
-    CGFloat w2 = BTAltTextWidth(gHourLabel.font, gHourLabel.text);
+
+    CGFloat pad = gBTSize * 0.04;
+    CGFloat labelTop = CGRectGetMinY(gHourLabel.frame);   // frame 顶恒定（labelH 不随轴变）
+
+    // 完整 baseAxis 拉长态字形中心 GBase（退出动画的恢复终点）
+    CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
+    if (baseH <= 0.0) baseH = gBTSize * 3.0;
+    gAltGBase = CGPointMake(gHourLabel.center.x, labelTop + pad + baseH / 2.0);
+
+    // 时间1目标字形中心 G1：隐藏标尺 center（时间1 label 垂直居中，ink 中心≈label center）
+    gAltG1 = gAltTimeLabel.center;
+
+    // 终点等比缩放：HGHT 轴只改高度、不改宽度，故 axis=100 字宽≈当前轴字宽 w100；
+    // 令缩放后宽度精确等于时间1字宽 w1，保证终点左右对齐、与时间1重合。
+    CGFloat w100 = BTAltTextWidth(gHourLabel.font, gHourLabel.text);
     CGFloat w1 = BTAltTextWidth(gAltTimeLabel.font, gAltTimeLabel.text);
-    if (w2 > 1.0 && w1 > 1.0) {
-        gAltScaleDown = MAX(0.08, MIN(0.9, w1 / w2));
+    gAltW100 = w100;
+    if (w100 > 1.0 && w1 > 1.0) {
+        gAltSEnd = MAX(0.05, MIN(1.0, w1 / w100));
     } else {
-        gAltScaleDown = 0.2;
+        gAltSEnd = 0.2;
     }
-    writeLog([NSString stringWithFormat:
-        @"[ALT-SWITCH] ENTER 时间2→时间1 startCenter=%@ target=%@ scale=%.3f W2=%.1f W1=%.1f time1(X=%.0f,Y=%.0f,S=%.0f,W=%ld,font=%@)",
-        NSStringFromCGPoint(gAltStartCenter), NSStringFromCGPoint(gAltTargetCenter),
-        gAltScaleDown, w2, w1, gAltX, gAltY, gAltS, (long)gAltW, gAltFont.length ? gAltFont : @"system"]);
 }
 
-// 按线性进度 p(0=时间2,1=时间1) 统一应用两个 label 的 transform/center/alpha
-static void BTAltApply(CGFloat p) {
+// 计算指定轴下 gHourLabel 标准布局（transform=identity）的字形中心
+static CGPoint BTAltStandardG(CGFloat axis) {
+    CGFloat pad = gBTSize * 0.04;
+    CGFloat labelTop = CGRectGetMinY(gHourLabel.frame);
+    CGFloat h = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : BTMeasureAxisGlyphH(axis);
+    if (h <= 0.0) h = gBTSize * 3.0;
+    return CGPointMake(gHourLabel.center.x, labelTop + pad + h / 2.0);
+}
+
+// 启动一次朝向 toTarget(0=恢复时间2 / 1=缩到时间1) 的可中断动画。
+// 关键：每次方向切换都 capture 当前“真实视觉呈现态”作为 from——
+//  · 动画中途反向：用上一帧插值结果 gAltCur*（视觉中心/缩放/轴），首帧 e≈0 精确复现当前画面；
+//  · 从稳定态启动：gHourLabel 是标准布局(transform=identity)，按当前真实渲染轴实时计算。
+// 因此任意时刻点按封面、动画中途来回切换都不会跳变。
+static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     if (!gHourLabel || !gAltTimeLabel) return;
-    CGFloat e = BTAltEaseOut(p);   // 运动进度：前快后慢，先收缩/移动到位，再交叉淡化
-    // gHourLabel：起点 center/scale1 → 目标 center/scaleDown；中后段快速淡出交给 overlay
-    CGPoint c = CGPointMake(gAltStartCenter.x + (gAltTargetCenter.x - gAltStartCenter.x) * e,
-                            gAltStartCenter.y + (gAltTargetCenter.y - gAltStartCenter.y) * e);
-    gHourLabel.center = c;
-    CGFloat s = 1.0 + (gAltScaleDown - 1.0) * e;
-    gHourLabel.transform = CGAffineTransformMakeScale(s, s);
-    gHourLabel.alpha = 1.0 - BTAltSmooth(0.60, 0.95, p);
-    gHourLabel.hidden = (p >= 0.999);
-    // overlay：固定在时间1目标 center，等 gHourLabel 收缩到位后淡入（轻微 1.12→1.0 收敛）
-    gAltTimeLabel.center = gAltTargetCenter;
-    CGFloat a = BTAltSmooth(0.55, 0.90, p);
-    gAltTimeLabel.alpha = a;
-    CGFloat os = 1.12 + (1.0 - 1.12) * a;
-    gAltTimeLabel.transform = CGAffineTransformMakeScale(os, os);
-    gAltTimeLabel.hidden = (p <= 0.001);
+    BTAltMeasureGeometry();
+
+    // capture 当前真实视觉态。不能只看 gAltAnimating：进入动画完成后的“稳定避让态”
+    // animating=NO 但 transform 仍是终点形变（非 identity），此时收起封面也必须从该视觉态
+    // 无缝起步。故以 layer.transform 是否 identity 为准：非 identity 说明当前正处于 alt 形变
+    // （动画中或稳定避让），用上一帧/终点缓存；identity 说明是标准时间2布局，实时计算。
+    CGFloat fromAxis, fromS;
+    CGPoint fromG;
+    BOOL transformed = !CGAffineTransformIsIdentity(gHourLabel.transform);
+    if (transformed) {
+        fromAxis = gAltCurAxis > 0.0 ? gAltCurAxis : gBTLastAppliedAxis;
+        fromS = gAltCurS;
+        fromG = gAltCurVisualG;
+    } else {
+        fromAxis = gBTLastAppliedAxis > 0.0 ? gBTLastAppliedAxis : gBTBaseAxis;
+        fromS = 1.0;
+        fromG = BTAltStandardG(fromAxis);
+    }
+    gAltFromAxis = fromAxis;
+    gAltFromS = fromS;
+    gAltFromG = fromG;
+
+    if (toTarget == 1) {
+        gAltToAxis = gShrinkHeight;
+        gAltToG = gAltG1;
+        gAltToS = gAltSEnd;
+        writeLog([NSString stringWithFormat:
+            @"[ALT-SWITCH] ENTER 时间2连续缩到时间1 fromAxis=%.0f fromG=%@ toG=%@ sEnd=%.3f w100=%.1f w1=%.1f baseH=%.1f minH=%.1f time1(X=%.0f,Y=%.0f,S=%.0f,W=%ld,font=%@)",
+            fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
+            gAltSEnd, gAltW100, BTAltTextWidth(gAltTimeLabel.font, gHourLabel.text),
+            gBTBaseGlyphH, gBTMinGlyphH,
+            gAltX, gAltY, gAltS, (long)gAltW, gAltFont.length ? gAltFont : @"system"]);
+    } else {
+        gAltToAxis = gBTBaseAxis;
+        gAltToG = gAltGBase;
+        gAltToS = 1.0;
+        writeLog([NSString stringWithFormat:
+            @"[ALT-SWITCH] EXIT 时间1→时间2 fromAxis=%.0f fromG=%@ toG=%@",
+            fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase)]);
+    }
+
+    gAltTarget = toTarget;
+    gAltAnimStart = now;
+    gAltAnimating = YES;
+    BTShrinkStartAnim();
+}
+
+// 按本次动画进度 t(0=from,1=to) 驱动 gHourLabel 单 label 连续形变：
+// ① HGHT 轴回缩/恢复（真实字体形变）② 等比缩放 ③ 平移到目标位置，终点字形与时间1重合。
+static void BTAltApply(CGFloat t) {
+    if (!gHourLabel || !gAltTimeLabel) return;
+    CGFloat e = BTAltEaseOut(t);
+
+    // ① 轴插值并重建该轴标准布局（内部先把 layer.affineTransform 复位 identity，再设标准 frame）
+    CGFloat axis = gAltFromAxis + (gAltToAxis - gAltFromAxis) * e;
+    if (axis < 100.0) axis = 100.0;
+    if (axis > 500.0) axis = 500.0;
+    BTApplyTimeLayout(axis, gBTBaseTopY);
+    gAltCurAxis = axis;
+
+    // ② 当前 axis 下字形 ink 高度：优先用 BTApplyTimeLayout 当帧实测缓存（精确），
+    //    异常时退回两端缓存线性插值。
+    CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : gBTSize * 3.0;
+    CGFloat minH  = gBTMinGlyphH > 0.0 ? gBTMinGlyphH : baseH * 0.22;
+    CGFloat hA = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : 0.0;
+    if (hA <= 0.0) {
+        CGFloat span = gBTBaseAxis - gShrinkHeight;
+        hA = (span > 1.0) ? (minH + (baseH - minH) * ((axis - gShrinkHeight) / span)) : baseH;
+    }
+    hA = MAX(minH * 0.5, MIN(baseH * 1.2, hA));
+
+    // ③ 标准 label 中心 C2（BTApplyTimeLayout 后、transform=identity）；center 全程保持不动
+    CGPoint C2 = gHourLabel.center;
+    CGFloat pad = gBTSize * 0.04;
+    CGFloat labelTop = CGRectGetMinY(gHourLabel.frame);
+    CGPoint Gcur = CGPointMake(C2.x, labelTop + pad + hA / 2.0);
+
+    // ④ 缩放因子 + 目标字形中心轨迹（fromG -> toG）
+    CGFloat s = gAltFromS + (gAltToS - gAltFromS) * e;
+    CGPoint Gtarget = CGPointMake(gAltFromG.x + (gAltToG.x - gAltFromG.x) * e,
+                                  gAltFromG.y + (gAltToG.y - gAltFromG.y) * e);
+
+    // ⑤ 围绕 C2 缩放 s 后，用 translation 把当前字形中心 Gcur 精确送到 Gtarget：
+    //    变换后点 = C2 + s*(Gcur-C2) + t  =>  t = Gtarget - C2 - s*(Gcur-C2)
+    CGFloat tx = Gtarget.x - C2.x - s * (Gcur.x - C2.x);
+    CGFloat ty = Gtarget.y - C2.y - s * (Gcur.y - C2.y);
+    CGAffineTransform tf = CGAffineTransformConcat(
+        CGAffineTransformMakeTranslation(tx, ty),
+        CGAffineTransformMakeScale(s, s));
+    gHourLabel.transform = tf;
+    gHourLabel.alpha = 1.0;
+    gHourLabel.hidden = NO;
+    // 记录当前视觉呈现态，供中途反向 capture
+    gAltCurS = s;
+    gAltCurVisualG = Gtarget;
+    // 隐藏标尺始终不显示
+    gAltTimeLabel.hidden = YES;
 }
 
 // 每帧推进；wantAlt=当前是否处于音乐大封面态（bigArt || musicExpanded）
@@ -3155,35 +3268,34 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
     // 复位任何残留并返回，由调用方走旧的 HGHT 轴回缩链兜底，绝不能因 overlay 缺失而永久跳过回缩。
     if (wantAlt && !gAltTimeLabel) BTAltConfigure();
     if (wantAlt && !gAltTimeLabel) {
-        if (gAltTarget != 0 || gAltP > 0.001) BTAltReset();
+        if (gAltTarget != 0 || gAltAnimating) BTAltReset();
         return;
     }
 
     NSInteger newTarget = wantAlt ? 1 : 0;
     if (newTarget != gAltTarget) {
-        if (newTarget == 1) BTAltEnsureEnterSetup(now);
-        // 若进入配置失败（gHourLabel 缺失等），不翻转目标，保持旧链可用
-        if (newTarget == 1 && !gAltTimeLabel) return;
-        gAltTarget = newTarget;
-        gAltPStart = gAltP;
-        gAltAnimStart = now;
-        BTShrinkStartAnim();
-        if (newTarget == 0) writeLog(@"[ALT-SWITCH] EXIT 时间1→时间2");
+        // 方向切换（含动画中途反向）：capture 当前视觉态并启动新动画
+        BTAltStartAnim(now, newTarget);
     }
-    if (gAltTarget != gAltP) {
-        CGFloat p = (now - gAltAnimStart) / kAltDur;
-        if (p < 0.0) p = 0.0;
-        if (p > 1.0) p = 1.0;
-        // gAltP 存线性时间进度；运动缓动(easeOut)在 BTAltApply 内计算，alpha 时序也基于线性进度
-        gAltP = gAltPStart + (CGFloat)(gAltTarget - gAltPStart) * p;
-        if (p >= 1.0) {
-            gAltP = (CGFloat)gAltTarget;
-            // 本次运动刚到达终点：只打一次完成日志（到达后 target==p，下一帧不再进入此块）
-            if (gAltTarget == 1) writeLog(@"[ALT-SWITCH] ENTER-DONE 已切换到时间1样式");
-            else writeLog(@"[ALT-SWITCH] EXIT-DONE 已恢复时间2");
+
+    // 仅在运动中推进并应用；稳定态(target 已到达、!animating)不重复重建字体/重绘，省电防发热。
+    if (gAltAnimating) {
+        CGFloat t = (now - gAltAnimStart) / kAltDur;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        BTAltApply(t);
+        if (t >= 1.0) {
+            gAltAnimating = NO;
+            if (gAltTarget == 1) {
+                writeLog(@"[ALT-SWITCH] ENTER-DONE 已缩到时间1位置");
+            } else {
+                writeLog(@"[ALT-SWITCH] EXIT-DONE 已恢复时间2");
+                // 退出动画终点是完整 baseAxis；同步旧回缩链轴状态，避免接管瞬间回跳。
+                gShrinkAxis = gBTBaseAxis;
+                gShrinkLastAppliedAxis = gBTBaseAxis;
+            }
         }
     }
-    BTAltApply(gAltP);
 }
 
 static void BTShrinkTick(CADisplayLink *link) {
@@ -3322,9 +3434,11 @@ static void BTShrinkTick(CADisplayLink *link) {
         // 动画中/稳定避让态由 BTAltApply 用 transform+center+alpha 驱动，必须跳过旧链，避免
         // BTApplyTimeLayout 重设 frame 与 transform 冲突；退出动画刚结束(进度归0)则继续走旧链复位。
         BOOL wantAlt = (bigArt || musicExpanded);
-        if (wantAlt || gAltTarget != 0 || gAltP > 0.001) {
+        // 目标为时间1（含稳定避让态）或任一方向动画进行中，都由 BTAlt 单 label 形变驱动并跳过旧链；
+        // 退出动画完成(target=0 且 !animating)后才放行旧链复位。
+        if (wantAlt || gAltTarget == 1 || gAltAnimating) {
             BTAltStep(now, wantAlt);
-            if (gAltTarget != 0 || gAltP > 0.001) {
+            if (gAltTarget == 1 || gAltAnimating) {
                 return;
             }
         }
