@@ -22,13 +22,14 @@
 			<key>label</key>
 			<string>启用插件</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>时间1</string>
 			<key>footerText</key>
-			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。</string>
+			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。时钟与分钟共用同一个字体，可在底部「字体库」统一导入。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -58,7 +59,7 @@
 			<key>key</key>
 			<string>TimeXY</string>
 			<key>label</key>
-			<string>位置</string>
+			<string>位置（时钟/分钟）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -68,7 +69,7 @@
 			<key>key</key>
 			<string>TimeSizeWeight</string>
 			<key>label</key>
-			<string>字号,粗细</string>
+			<string>字号,粗细（时钟/分钟）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -78,21 +79,7 @@
 			<key>key</key>
 			<string>TimeColorHex</string>
 			<key>label</key>
-			<string>颜色,透明度</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>时间1 · 时钟字体</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
+			<string>颜色,透明度（时钟/分钟）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -102,43 +89,18 @@
 			<key>fontKey</key>
 			<string>TimeFont</string>
 			<key>fontSegment</key>
-			<integer>0</integer>
+			<integer>-2</integer>
 			<key>label</key>
-			<string>选择时钟字体</string>
+			<string>选择字体（时钟/分钟共用）</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>时间1 · 分钟字体（拆分时生效）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_pickFont:</string>
-			<key>fontKey</key>
-			<string>TimeFont</string>
-			<key>fontSegment</key>
-			<integer>1</integer>
-			<key>label</key>
-			<string>选择分钟字体</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>时间2 · 大时间拉长（与时间1互锁）</string>
+			<string>时间2 · 大时间拉长</string>
 			<key>footerText</key>
-			<string>启用时间2会自动关闭时间1，反之亦然；两个都关闭则恢复系统原生时间。通知/音乐出现时的挤压回缩已默认开启，无需设置。</string>
+			<string>通知/音乐出现时的挤压回缩已默认开启，无需设置；大封面展开时自动缩为顶部紧凑横排。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -232,11 +194,14 @@
 			<key>placeholder</key>
 			<string>FFFFFF</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>日期与星期</string>
+			<key>footerText</key>
+			<string>日期与星期共用同一个字体，可在底部「字体库」统一导入；位置、字号、粗细、颜色仍可分别设置。关闭本开关后，时间2大封面缩为紧凑横排时只显示居中时间。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -310,61 +275,24 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>日期 · 字体</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
 			<key>fontKey</key>
 			<string>DateFont</string>
 			<key>fontSegment</key>
-			<integer>0</integer>
+			<integer>-2</integer>
 			<key>label</key>
-			<string>选择日期字体</string>
+			<string>选择字体（日期/星期共用）</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>星期 · 字体</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
-			<string>lt_pickFont:</string>
-			<key>fontKey</key>
-			<string>DateFont</string>
-			<key>fontSegment</key>
-			<integer>1</integer>
-			<key>label</key>
-			<string>选择星期字体</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>农历（并入日期日历，独立样式）</string>
+			<string>农历</string>
+			<key>footerText</key>
+			<string>农历并入日期日历，使用独立位置/字号/颜色；字体在底部「字体库」统一导入。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -410,14 +338,6 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
 			<string>lt_pickFont:</string>
 			<key>fontKey</key>
 			<string>LunarFont</string>
@@ -426,11 +346,14 @@
 			<key>label</key>
 			<string>选择农历字体</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>自定义文本</string>
+			<key>footerText</key>
+			<string>留空则不显示；字体在底部「字体库」统一导入。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -476,14 +399,6 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>action</key>
-			<string>lt_importFont:</string>
-			<key>label</key>
-			<string>导入字体（文件 App）</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>action</key>
 			<string>lt_pickFont:</string>
 			<key>fontKey</key>
 			<string>CustomFont</string>
@@ -492,6 +407,7 @@
 			<key>label</key>
 			<string>选择自定义字体</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -528,11 +444,12 @@
 			<key>label</key>
 			<string>锁头缩放(倍)</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>footer</key>
-			<string>字体库目录（也可用 Filza 直接放入 ttf/otf/ttc，再点“选择字体”）：/var/mobile/LockTime/Fonts</string>
+			<key>footerText</key>
+			<string>所有字体统一从本字体库选择。也可用 Filza 直接把 ttf/otf/ttc 放入目录后点“刷新字体列表”：/var/mobile/LockTime/Fonts</string>
 			<key>label</key>
 			<string>字体库</string>
 		</dict>

@@ -1,9 +1,9 @@
 //
 //  LockTimePrefsRootListController.m
 //  设置面板：写入偏好 plist 后发 Darwin 通知，SpringBoard 端主线程实时生效
-//  v110：
-//   - 移除锁屏快捷键（手电筒/相机/背景）与“农历替换运营商”
-//   - 农历并入日期日历组，独立位置/字号/粗细/颜色/字体（Lunar* 键）
+//  165：
+//   - 时间1 时钟/分钟合并为一个“选择字体”，日期/星期合并为一个“选择字体”（均写双段相同值）
+//   - 农历/自定义文本只保留“选择字体”，所有导入统一收归底部“字体库”组
 //   - 字体改为“导入字体（文件 App）+ 选择字体（自动枚举 /var/mobile/LockTime/Fonts）”
 //
 
@@ -146,6 +146,8 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         [fm createDirectoryAtPath:kFontsDir withIntermediateDirectories:YES
                       attributes:@{NSFilePosixPermissions: @0777} error:nil];
     }
+    // 合并字体（时间1时钟/分钟、日期/星期）旧配置一次性归一化为双段相同值
+    [self lt_normalizeMergedFonts];
     // 显式绑定按钮 target/action（兜底：不依赖 plist 解析差异，保证“选择/导入/刷新”可点）
     [self lt_bindFontActions];
     // 给“选择字体”按钮动态追加当前已选字体名
@@ -195,7 +197,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
             [self unlinkSplitPair:prefs key:@"TimeXY"];
             [self unlinkSplitPair:prefs key:@"TimeSizeWeight"];
             [self unlinkSplitPair:prefs key:@"TimeColorHex"];
-            [self unlinkSplitPair:prefs key:@"TimeFont"];
+            // 字体已合并为时钟/分钟共用：TimeFont 始终保留双段相同值，关闭拆分也不砍段
         }
     }
 
@@ -277,13 +279,19 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     return out;
 }
 
-// 读取某字体 key 某一段当前值（segment<0 表示单段 key）
+// 读取某字体 key 某一段当前值。
+// segment：-1=单段整键（农历/自定义）；-2=合并双段（时钟/分钟、日期/星期共用，显示第一段）；>=0=双段中的指定段
 - (NSString *)lt_fontValueForKey:(NSString *)key segment:(NSInteger)segment {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
     NSString *raw = prefs[key];
     if (![raw isKindOfClass:[NSString class]]) raw = @"";
-    if (segment < 0) return raw;
+    if (segment == -1) return raw;
     NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];
+    if (segment == -2) {
+        // 合并选择器只展示主段（时钟/日期）；双段值由 lt_writeFontValue 保证相同
+        return parts.count ? [parts[0] stringByTrimmingCharactersInSet:
+                              [NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+    }
     if (segment < (NSInteger)parts.count) {
         return [parts[segment] stringByTrimmingCharactersInSet:
                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -291,12 +299,16 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     return @"";
 }
 
-// 写回某字体 key 的某一段（segment<0 整键覆盖；否则保留其它段）
+// 写回某字体 key 的某一段。
+// segment：-1=整键覆盖；-2=合并双段，两段写相同值；>=0=只改指定段、保留其它段
 - (void)lt_writeFontValue:(NSString *)value forKey:(NSString *)key segment:(NSInteger)segment {
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
-    if (segment < 0) {
+    if (segment == -1) {
         prefs[key] = value ?: @"";
+    } else if (segment == -2) {
+        NSString *v = value ?: @"";
+        prefs[key] = [NSString stringWithFormat:@"%@/%@", v, v];
     } else {
         NSString *raw = [prefs[key] isKindOfClass:[NSString class]] ? prefs[key] : @"";
         NSMutableArray<NSString *> *parts =
@@ -306,6 +318,27 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         prefs[key] = [parts componentsJoinedByString:@"/"];
     }
     [prefs writeToFile:kPrefsPath atomically:YES];
+}
+
+// 合并字体迁移：TimeFont（时钟/分钟）、DateFont（日期/星期）旧配置若两段不同，
+// 以第一段（时钟/日期）为准归一化为双段相同值；已是相同值或缺失则不动（幂等）。
+- (void)lt_normalizeMergedFonts {
+    NSMutableDictionary *prefs =
+        [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
+    BOOL changed = NO;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSString *key in @[@"TimeFont", @"DateFont"]) {
+        NSString *raw = prefs[key];
+        if (![raw isKindOfClass:[NSString class]]) continue;
+        NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];
+        NSString *first = parts.count ? [parts[0] stringByTrimmingCharactersInSet:ws] : @"";
+        NSString *second = parts.count >= 2 ? [parts[1] stringByTrimmingCharactersInSet:ws] : @"";
+        if (![first isEqualToString:second]) {
+            prefs[key] = [NSString stringWithFormat:@"%@/%@", first, first];
+            changed = YES;
+        }
+    }
+    if (changed) [prefs writeToFile:kPrefsPath atomically:YES];
 }
 
 - (void)lt_postChanged {
