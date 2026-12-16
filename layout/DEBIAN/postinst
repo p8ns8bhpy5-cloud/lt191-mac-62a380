@@ -43,6 +43,23 @@ if [ -n "$JBROOT" ]; then
     if [ -d "$DL" ]; then
         mkdir -p "$TI" 2>/dev/null || true
         if [ -d "$TI" ]; then
+            # 2.0) 合并迁移清理：独立 BigTime(com.xiaoyu.bigtime) 卸载后，其 postinst 运行时
+            #      复制到本 TweakInject 目录的 BigTime.dylib/BigTime.plist 不会被 dpkg 删除
+            #      （BigTime 没有 postrm，且这些副本不在 deb 文件清单内），残留会被 NathanLR
+            #      继续注入，与本合并版 LockTime 形成双 hook（时间标签被两个 dylib 同时处理，
+            #      表现为不生效/异常）。这里幂等删除这两个“BigTime 专属文件名”的运行时副本。
+            #      注意：
+            #        - 只删 BigTime.dylib / BigTime.plist，绝不 rm LockTime.*（历史教训：
+            #          TweakInject 可能是指向 DynamicLibraries 的符号链接，且 LockTime 自身
+            #          双目录副本不能删）；
+            #        - 不删 axs66.otf：它是通用字体名，LockTime 也用同名同内容文件，下面的
+            #          cp -f 会直接覆盖旧副本；若此处先 rm，在 TweakInject 为符号链接时会误删
+            #          $DL 下 LockTime 刚装好的字体实体，导致复制源缺失；
+            #        - 不删 $DL 下的 BigTime.*：那是 dpkg 数据库管理的文件，正常卸载 BigTime
+            #          时已由 dpkg 删除，此处不越界，避免破坏 dpkg 一致性。
+            for old in BigTime.dylib BigTime.plist; do
+                rm -f "$TI/$old" 2>/dev/null || true
+            done
             for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf"; do
                 [ -f "$f" ] || continue
                 cp -f "$f" "$TI/" 2>/dev/null || true
@@ -88,6 +105,8 @@ done
              "$JBROOT/usr/lib/TweakInject/LockTime.dylib" \
              "$JBROOT/usr/lib/TweakInject/LockTime.plist" \
              "$JBROOT/usr/lib/TweakInject/axs66.otf" \
+             "$JBROOT/usr/lib/TweakInject/BigTime.dylib" \
+             "$JBROOT/usr/lib/TweakInject/BigTime.plist" \
              "$FONT_DIR/axs66.otf"; do
         if [ -e "$p" ]; then
             echo "OK   $p ($(stat -f%z "$p" 2>/dev/null || stat -c%s "$p" 2>/dev/null) bytes)"
