@@ -710,7 +710,7 @@ static CGFloat   gShrinkHeight = 100.0;  // 回缩到的最短 HGHT 轴值（默
 // 碰撞式连续回缩（仿参考插件“吸铁石排斥”手感）：
 //  卡片顶部碰到时间自然底部后才开始挤压；卡片上滑多少，时间底部就连续上收多少，
 //  下滑则连续回弹；顶部始终锚定 gBTBaseTopY 不动，只收 HGHT 垂直长度。
-static const CGFloat   kBTContactGap = 0.0;    // 接触后时间底部与卡片顶部保留的间隙(pt)，0=碰到即缩
+static const CGFloat   kBTContactGap = 8.0;    // 163：时间底部与卡片顶部保留的间隙(pt)，卡片一出现即避让到其上方留呼吸距
 static const double    kBTFollowLerp = 0.55;   // 有卡片时每帧逼近目标轴的比例（大=跟手，约2~3帧到位）
 static const double    kBTRelaxLerp = 0.12;    // 卡片消失后回弹到基础态的平滑比例
 static const NSTimeInterval kBTFindThrottle = 0.08; // 视图树全量扫描节流（秒），拖动时靠每帧读缓存卡片
@@ -2426,6 +2426,21 @@ static CGRect BTVisualRectInWindow(UIView *v, UIWindow *win) {
     return [v convertRect:v.bounds toView:win];
 }
 
+// 163：与 BTVisualRectInWindow 同一视觉时基（presentationLayer）的“视图内点 → window 坐标”转换。
+// 碰撞函数取时间顶部时必须与卡片 cardTop（presentationLayer）同时基：旧实现用 model convertPoint:，
+// 上滑手势中锚点 model 与 presentation 不同步，曾出现 cardT=418 而 labelTop=-668 的垃圾帧，
+// 导致 overlap 误判、musicCompact/碰撞分支在阈值附近横跳、时间底部在卡片顶部抖动。
+static CGPoint BTVisualPointInWindow(UIView *v, CGPoint p, UIWindow *win) {
+    if (!v || !win) return CGPointMake(0.0, CGFLOAT_MAX);
+    CALayer *pres = v.layer.presentationLayer;
+    CALayer *winRoot = win.layer.presentationLayer ?: win.layer;
+    if (pres && pres.bounds.size.width > 0.0 && pres.bounds.size.height > 0.0) {
+        CGPoint q = [pres convertPoint:p toLayer:winRoot];
+        if (isfinite(q.x) && isfinite(q.y)) return q;
+    }
+    return [v convertPoint:p toView:win];
+}
+
 // v37：在锁屏 window 内扫描“音乐大封面/长看”对应的大内容宿主视图。
 // iOS17 封面本身是 _UIScenePresentationView 远程图层（SpringBoard 看不到封面 UIImageView/MRUArtworkView），
 // 但承载它的宿主（CSActivityItemViewController.view / 展开 PLPlatterView / NCNotificationLongLookView）在视图树内，
@@ -3330,10 +3345,16 @@ static CGFloat BTShrinkComputeTargetAxis(CGFloat cardTop, UIWindow *win,
     // gHourLabel.transform 非 identity，convertRect 会返回变换后外接矩形，minY 偏离标准顶部
     // （真机曾误得 238 vs 标准 118），导致 overlap 误算、旧链错误回缩。标准布局顶部恒为
     // gBTBaseTopY（相对全屏 gContainer），改用 gContainer 固定点转换，既兼容系统位移又不受自身 transform 影响。
+    // 163：必须走 BTVisualPointInWindow（presentationLayer），与卡片 cardTop 同一视觉时基；旧 model
+    // convertPoint: 在上滑手势锚点 model/presentation 不同步时会吐出 -668 垃圾值，造成碰撞误判与横跳。
     CGFloat labelTopWin = gBTBaseTopY;
     if (gContainer && win) {
-        CGPoint topInWin = [gContainer convertPoint:CGPointMake(0.0, gBTBaseTopY) toView:win];
-        labelTopWin = topInWin.y;
+        CGPoint topInWin = BTVisualPointInWindow(gContainer, CGPointMake(0.0, gBTBaseTopY), win);
+        // 异常帧保护：正常上滑时间随锚点上移，顶部可能为负但不会远超一屏；超出 [−screenH, 2screenH]
+        // 视为转换异常（锚点重建/转场），回退标准顶部，避免垃圾 overlap 把轴压到最短。
+        if (topInWin.y > -win.bounds.size.height && topInWin.y < win.bounds.size.height * 2.0) {
+            labelTopWin = topInWin.y;
+        }
     }
     // 与 BTApplyTimeLayout 完全一致的固定字形顶内边距
     CGFloat topPad = gBTSize * 0.04;
@@ -4306,10 +4327,14 @@ static void BTShrinkTick(CADisplayLink *link) {
                     targetAxis, gShrinkAxis, gShrinkHeight]);
             }
         } else if (musicCompact) {
-            // v39：音乐小封面/紧凑态（真机 300x167@y420，几何稳定为 compact，且无系统展开信号）
-            // → 用户明确要求“小封面复原拉长”，平滑回到基础拉长轴，不走碰撞连续映射。
+            // 163：小封面音乐卡“出现即避让”。旧逻辑无条件 targetAxis=gBTBaseAxis 恢复拉长，当用户把时间
+            // 拉长到 baseAxis=450（自然底部 y≈443）而小封面卡 top=420 时，卡片直接盖住时间底部 23pt。
+            // 现统一走碰撞连续映射：卡片顶部在时间自然底部下方（不重叠）时函数自然返回 baseAxis=450
+            // （保持拉长，兼容 v39）；卡片顶部一进入时间底部上方，targetAxis 连续回缩到“时间底部=卡片
+            // 顶部-kBTContactGap”，卡片出现/上滑时时间始终在卡片顶部上方，不再被盖、不在阈值处横跳。
             gShrinkLastFound = now;
-            targetAxis = gBTBaseAxis;
+            CGFloat mcOverlap = 0.0, mcNaturalBottom = 0.0, mcLabelTop = 0.0;
+            targetAxis = BTShrinkComputeTargetAxis(cardTop, win, &mcOverlap, &mcNaturalBottom, &mcLabelTop);
             gShrinkTargetAxis = targetAxis;
             double diff = targetAxis - gShrinkAxis;
             if (fabs(diff) < 0.25) gShrinkAxis = targetAxis;
@@ -4321,9 +4346,9 @@ static void BTShrinkTick(CADisplayLink *link) {
             if (now - gMusicExpandLastLog > 0.8) {
                 gMusicExpandLastLog = now;
                 writeLog([NSString stringWithFormat:
-                    @"[SHRINK] MUSIC-COMPACT geom=%@ cardTop=%.0f cardH=%.0f cardBottom=%.0f screenH=%.0f → 恢复拉长 targetAxis=%.1f axis=%.1f baseAxis=%.0f",
+                    @"[SHRINK] MUSIC-COMPACT geom=%@ cardTop=%.0f cardH=%.0f overlap=%.0f natBottom=%.0f → 碰撞避让 targetAxis=%.1f axis=%.1f baseAxis=%.0f",
                     geomSrc.length ? geomSrc : @"-",
-                    cardTop, cardH, cardBottom, screenH,
+                    cardTop, cardH, mcOverlap, mcNaturalBottom,
                     targetAxis, gShrinkAxis, gBTBaseAxis]);
             }
         } else if (hasCard) {
