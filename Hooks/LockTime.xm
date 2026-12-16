@@ -710,7 +710,7 @@ static CGFloat   gShrinkHeight = 100.0;  // 回缩到的最短 HGHT 轴值（默
 // 碰撞式连续回缩（仿参考插件“吸铁石排斥”手感）：
 //  卡片顶部碰到时间自然底部后才开始挤压；卡片上滑多少，时间底部就连续上收多少，
 //  下滑则连续回弹；顶部始终锚定 gBTBaseTopY 不动，只收 HGHT 垂直长度。
-static const CGFloat   kBTContactGap = 8.0;    // 163：时间底部与卡片顶部保留的间隙(pt)，卡片一出现即避让到其上方留呼吸距
+static const CGFloat   kBTContactGap = 2.0;    // 164：时间底部与卡片顶部保留的间隙(pt)，卡片一出现即避让到其上方（2pt 贴近，避免回缩过多）
 static const double    kBTFollowLerp = 0.55;   // 有卡片时每帧逼近目标轴的比例（大=跟手，约2~3帧到位）
 static const double    kBTRelaxLerp = 0.12;    // 卡片消失后回弹到基础态的平滑比例
 static const NSTimeInterval kBTFindThrottle = 0.08; // 视图树全量扫描节流（秒），拖动时靠每帧读缓存卡片
