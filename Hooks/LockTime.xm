@@ -2610,7 +2610,8 @@ static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
 static BOOL BTLockScreenActive(void) {
     if (gLockVisible) return YES;
     @try {
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        // 用 BTAllWindows（UIWindowScene.windows 兼容封装），避免直接用已弃用的 UIApplication.windows 触发 -Werror
+        for (UIWindow *w in BTAllWindows()) {
             NSString *cn = NSStringFromClass(w.class) ?: @"";
             if ([cn containsString:@"CoverSheet"] && !w.hidden && w.alpha > 0.01 &&
                 w.bounds.size.height > 100.0) {
