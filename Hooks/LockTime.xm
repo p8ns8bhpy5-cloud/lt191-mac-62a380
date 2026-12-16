@@ -902,6 +902,13 @@ static NSInteger      gMusicGeomCandidateFrames = 0;    // 候选态连续帧数
 static CGFloat        gMusicGeomLastTop = -1.0;
 static CGFloat        gMusicGeomLastH = 0.0;
 static NSTimeInterval gMusicGeomLastLog = 0;
+static BOOL           gTickFromPoll = NO;        // 154：本次 tick 是否由 Poll 兜底(nil)驱动，否则为 displayLink 60fps
+
+// 154：距最近一次点按音乐卡(interactionBegan)的毫秒数；未点按返回 -1。用于量化“点击→时间动画启动”延迟。
+static CGFloat BTMSinceInteraction(void) {
+    if (gMusicInteractionAt <= 0.0) return -1.0;
+    return ([NSDate timeIntervalSinceReferenceDate] - gMusicInteractionAt) * 1000.0;
+}
 
 // 按指定 HGHT 轴实测“00:00”字形高度（碰撞几何用）；失败时用与 BTApplyTimeLayout 一致的经验公式兜底。
 // 必须放在 gBTSize/gBTWidth/gBTWeight 全局声明之后。
@@ -2563,7 +2570,6 @@ static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
 static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat screenH, CGFloat screenW,
                                 BOOL musicPresent, NSTimeInterval now, NSString **outSrc,
                                 BOOL notifCoexist) {
-    (void)now;
     BOOL isMainCard = (w >= screenW * 0.78 && h >= 110.0 && h <= 185.0 && screenH > 0.0);
     if (!musicPresent || !isMainCard) {
         if (!musicPresent) {
@@ -2590,6 +2596,10 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
 
     if (voteExpand || voteCompact) {
         BOOL candidate = voteExpand;
+        // 154：用户主动点按切换后的 1.2s 窗口内，几何二态是确定性的（model frame 在动画首帧即到最终值），
+        // 防抖 3→2 帧（60fps 下约 32ms），让时间动画与封面展开同步启动；非交互窗口（通知上滑/系统自动布局）保持 3 帧防噪声。
+        BOOL inTapWindow = (gMusicInteractionAt > 0.0 && now - gMusicInteractionAt < 1.2);
+        NSInteger needFrames = inTapWindow ? 2 : 3;
         if (candidate == gMusicGeomExpanded) {
             gMusicGeomCandidateFrames = 0;
         } else {
@@ -2599,13 +2609,21 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
             } else {
                 gMusicGeomCandidateFrames++;
             }
-            if (gMusicGeomCandidateFrames >= 3) {
+            if (inTapWindow) {
+                writeLog([NSString stringWithFormat:
+                    @"[MUSIC-GEOM] 候选 f=%ld/%ld %@ top=%.0f h=%.0f dt=%.0fms src=%@",
+                    (long)gMusicGeomCandidateFrames, (long)needFrames,
+                    candidate ? @"大封面" : @"小封面", top, h,
+                    BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
+            }
+            if (gMusicGeomCandidateFrames >= needFrames) {
                 gMusicGeomExpanded = candidate;
                 gMusicGeomCandidateFrames = 0;
                 writeLog([NSString stringWithFormat:
-                    @"[MUSIC-GEOM] 翻转 → %@ (top=%.0f h=%.0f w=%.0f screenH=%.0f)",
+                    @"[MUSIC-GEOM] 翻转 → %@ (top=%.0f h=%.0f w=%.0f screenH=%.0f dt=%.0fms src=%@ tapWin=%d)",
                     candidate ? @"大封面展开→缩100" : @"小封面紧凑→恢复拉长",
-                    top, h, w, screenH]);
+                    top, h, w, screenH,
+                    BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link", inTapWindow]);
             }
         }
     }
@@ -3545,15 +3563,17 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
         if (!gDateWeekEnabled) BTCompactSetNativeDateHidden(YES);
         if (gAltUseRealDate) {
             writeLog([NSString stringWithFormat:
-                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(设置项日期) fromAxis=%.0f fromG=%@ toTimeG=%@ dateTo=%@ weekTo=%@ dateSize=%.1f sEnd=%.3f w100=%.1f cy=%.1f",
+                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(设置项日期) fromAxis=%.0f fromG=%@ toTimeG=%@ dateTo=%@ weekTo=%@ dateSize=%.1f sEnd=%.3f w100=%.1f cy=%.1f dt=%.0fms src=%@",
                 fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
                 NSStringFromCGPoint(gAltDateTo), NSStringFromCGPoint(gAltWeekTo),
-                gAltDateSize, gAltSEnd, gAltW100, gAltG1.y]);
+                gAltDateSize, gAltSEnd, gAltW100, gAltG1.y,
+                BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
         } else {
             writeLog([NSString stringWithFormat:
-                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(内置兜底) fromAxis=%.0f fromG=%@ toTimeG=%@ dateG=%@ sEnd=%.3f w100=%.1f",
+                @"[ALT-SWITCH] ENTER 时间2缩到compact横排(内置兜底) fromAxis=%.0f fromG=%@ toTimeG=%@ dateG=%@ sEnd=%.3f w100=%.1f dt=%.0fms src=%@",
                 fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltG1),
-                NSStringFromCGPoint(gCompactDateLabel.center), gAltSEnd, gAltW100]);
+                NSStringFromCGPoint(gCompactDateLabel.center), gAltSEnd, gAltW100,
+                BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
         }
     } else {
         gAltToAxis = gBTBaseAxis;
@@ -3561,14 +3581,16 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
         gAltToS = 1.0;
         if (gAltUseRealDate) {
             writeLog([NSString stringWithFormat:
-                @"[ALT-SWITCH] EXIT compact横排→时间2(设置项日期) fromAxis=%.0f fromG=%@ toG=%@ dateFrom=%@ weekFrom=%@",
+                @"[ALT-SWITCH] EXIT compact横排→时间2(设置项日期) fromAxis=%.0f fromG=%@ toG=%@ dateFrom=%@ weekFrom=%@ dt=%.0fms src=%@",
                 fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase),
-                NSStringFromCGPoint(gAltDateFrom), NSStringFromCGPoint(gAltWeekFrom)]);
+                NSStringFromCGPoint(gAltDateFrom), NSStringFromCGPoint(gAltWeekFrom),
+                BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
         } else {
             writeLog([NSString stringWithFormat:
-                @"[ALT-SWITCH] EXIT compact横排→时间2(内置兜底) fromAxis=%.0f fromG=%@ toG=%@ dateAlpha=%.2f",
+                @"[ALT-SWITCH] EXIT compact横排→时间2(内置兜底) fromAxis=%.0f fromG=%@ toG=%@ dateAlpha=%.2f dt=%.0fms src=%@",
                 fromAxis, NSStringFromCGPoint(fromG), NSStringFromCGPoint(gAltGBase),
-                gCompactDateLabel.alpha]);
+                gCompactDateLabel.alpha,
+                BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
         }
     }
 
@@ -3741,6 +3763,7 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
 
 static void BTShrinkTick(CADisplayLink *link) {
     @try {
+        gTickFromPoll = (link == nil);   // 154：nil=Poll 兜底驱动(受0.5s心跳阈值限制,约2fps)，非 nil=displayLink 60fps
         // 仅时间2驱动回缩；切到时间1/关闭时立即停帧（Poll 入口也有同样门控，双保险）
         if (gTimeActive != 2) { BTShrinkStopLink(); return; }
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -4064,14 +4087,40 @@ static void BTShrinkTick(CADisplayLink *link) {
 }
 
 static void BTShrinkStartAnim(void) {
-    if (gShrinkAnimating) return;
-    gShrinkAnimating = YES;
-    if (!gShrinkLink) {
-        gShrinkLink = [CADisplayLink displayLinkWithTarget:[BTShrinkDriver shared]
-                                                  selector:@selector(tick:)];
-        [gShrinkLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    // 154：不能用 gShrinkAnimating 守卫直接 return。锁屏静置时系统会挂起 CADisplayLink
+    // （link 对象仍在、gShrinkAnimating 仍为 YES），旧逻辑会跳过 paused=NO，导致只能靠 Poll
+    // 兜底（受 0.5s 心跳阈值限制，实际约 2fps）驱动，几何 3 帧防抖累计可达 0.5s 以上，
+    // 时间动画明显晚于封面展开（真机反馈“封面打开完时间才变小，有停顿”）。
+    if (gShrinkLink) {
+        gShrinkAnimating = YES;
+        gShrinkLink.paused = NO;   // 已存在：无条件确保恢复（覆盖系统挂起/自身 paused 两种情况）
+        return;
     }
+    gShrinkAnimating = YES;
+    gShrinkLink = [CADisplayLink displayLinkWithTarget:[BTShrinkDriver shared]
+                                              selector:@selector(tick:)];
+    [gShrinkLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     gShrinkLink.paused = NO;
+}
+
+// 154：用户点按音乐卡的最前置瞬间（significantUserInteractionBeganForItem）强制唤醒每帧驱动。
+// 锁屏静置后 displayLink 可能被系统挂起，而 Poll 兜底受“心跳超 0.5s 才驱动一次”的反馈环限制实际
+// 仅约 2fps，无法跟手；点击是低频事件，故无条件重建一个全新 link，触摸活跃期立即恢复 60fps，让几何
+// 检测/时间形变与系统封面展开动画同步启动。重建只重置旧 HGHT 链的 gShrinkAnimating，不碰独立的
+// gAltAnimating 形变状态机，动画中途连点反向也不会跳变。
+static void BTShrinkKickLink(void) {
+    if (gTimeActive != 2) return;   // 仅时间2需要每帧形变；时间1/关闭不唤醒
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 点击是低频主动事件：无条件重建一个全新 displayLink，确保触摸活跃期以 60fps 回调。
+    // 不能只看 gShrinkTickHeartbeat——Poll 兜底 BTShrinkTick(nil) 也会刷新它，会掩盖 link 被系统挂起；
+    // 且 Poll 兜底因“刷新心跳→需再等 0.5s 才触发”的反馈环实际仅约 2fps，无法跟手。
+    BOOL hadLink = (gShrinkLink != nil);
+    CGFloat staleMs = (gShrinkTickHeartbeat > 0.0) ? (now - gShrinkTickHeartbeat) * 1000.0 : -1.0;
+    BTShrinkStopLink();
+    BTShrinkStartAnim();
+    gShrinkTickHeartbeat = now;
+    writeLog([NSString stringWithFormat:
+        @"[ALT-KICK] 点击重建60fps驱动（旧link=%d，距上次tick %.0fms）", hadLink, staleMs]);
 }
 
 // v39：主动枚举进程内 MRU 媒体控制器实例，读取 layout/showArtworkView。
@@ -5435,7 +5484,8 @@ static BOOL gDateRestoring = NO;
         NSString *gid = BTSafeGroupingIdentifier(item);
         if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
             gMusicInteractionAt = [NSDate timeIntervalSinceReferenceDate];
-            writeLog(@"[MUSIC-STATE] interactionBegan=music（用户点按音乐卡，等待展开）");
+            writeLog(@"[MUSIC-STATE] interactionBegan=music t0（用户点按音乐卡，立即唤醒60fps驱动）");
+            BTShrinkKickLink();   // 154：点击瞬间强制恢复/重建 displayLink，时间动画与封面展开同步启动
             BTShrinkSchedulePoll();
         }
     } @catch (__unused NSException *e) {}
