@@ -199,6 +199,14 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         }
     }
 
+    // 时间1 / 时间2 互锁：打开其中一个开关，自动关闭另一个（SpringBoard 端 resolveTimeMode 再兜底归一化）。
+    // 仅在“打开”时联动；关闭一个不强制打开另一个（允许两者都关，此时恢复系统原生时间）。
+    if ([key isEqualToString:@"Time1Enabled"] && [value boolValue]) {
+        [prefs setObject:@NO forKey:@"Time2Enabled"];
+    } else if ([key isEqualToString:@"Time2Enabled"] && [value boolValue]) {
+        [prefs setObject:@NO forKey:@"Time1Enabled"];
+    }
+
     [prefs writeToFile:kPrefsPath atomically:YES];
     [self lt_postChanged];
     [self reloadSpecifiers];

@@ -1,5 +1,5 @@
 #!/bin/sh
-# LockTime（锁屏时间自定义）安装后脚本
+# LockTime（锁屏时间自定义 · 时间1/时间2 合并版）安装后脚本
 # 本插件只注入 SpringBoard（时间/日期/星期/农历标签 + 锁屏视图 hook），不涉及守护进程。
 # 故意不 killall SpringBoard：Sileo 安装完成后会提示“注销/Respring”，由用户手动注销一次
 # 即可加载新 dylib，避免安装中途强杀桌面导致收尾异常。任何一步失败都不阻塞安装（最后 exit 0）。
@@ -7,7 +7,7 @@
 # 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
 #   deb 实体只放在传统目录
 #     /var/jb/Library/MobileSubstrate/DynamicLibraries/
-#   本脚本在安装后把同一份 dylib+filter 复制到 NathanLR/ElleKit 真机实际扫描的
+#   本脚本在安装后把同一份 dylib+filter+内置 axs66.otf 复制到 NathanLR/ElleKit 真机实际扫描的
 #     /var/jb/usr/lib/TweakInject/
 #   为什么 TweakInject 不直接打进 deb：曾在 data.tar 硬编码 TweakInject 深层文件却漏了
 #   多层父目录条目，真机 dpkg 解压报 “unable to create .../TweakInject/xxx.dylib.dpkg-new:
@@ -32,23 +32,25 @@ if [ -n "$JBROOT" ]; then
     # 1) 传统目录权限归一（deb 实体文件所在）。
     chmod 0755 "$DL/LockTime.dylib" 2>/dev/null || true
     chmod 0644 "$DL/LockTime.plist" 2>/dev/null || true
+    chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
 
     # 2) 复制到 TweakInject（NathanLR/ElleKit 实际扫描目录）。
     #    - 目录不存在则创建；
     #    - 若 TweakInject 本身是指向 DynamicLibraries 的符号链接，cp 会报 same file，
     #      用 || true 忽略（此时本就是同一份文件，无需复制）；
     #    - 复制失败也不阻塞安装，DynamicLibraries 那份仍在。
+    #    - 内置 axs66.otf 与 dylib 同目录一起复制，BTFindBuiltinFont 会从 dylib 同目录找到它。
     if [ -d "$DL" ]; then
         mkdir -p "$TI" 2>/dev/null || true
         if [ -d "$TI" ]; then
-            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist"; do
+            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf"; do
                 [ -f "$f" ] || continue
                 cp -f "$f" "$TI/" 2>/dev/null || true
-                if [ "$(basename "$f")" = "LockTime.dylib" ]; then
-                    chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true
-                else
-                    chmod 0644 "$TI/LockTime.plist" 2>/dev/null || true
-                fi
+                case "$(basename "$f")" in
+                    LockTime.dylib) chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true ;;
+                    *.plist)        chmod 0644 "$TI/LockTime.plist" 2>/dev/null || true ;;
+                    *.otf)          chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
+                esac
             done
         fi
     fi
@@ -61,5 +63,39 @@ mkdir -p "$FONT_DIR" 2>/dev/null || true
 chown mobile:mobile /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || \
     chown 501:501 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
 chmod 0777 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
+
+# 3.1) 把内置 axs66.otf 复制到字体库（时间2可变字体引擎 + 面板“选择字体”枚举都能看到）。
+#      源可能在 $DL（/var/jb/...）或根 /Library/...，逐个候选探测，失败不阻塞。
+for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+           "/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+           "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
+    if [ -f "$src" ]; then
+        cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        break
+    fi
+done
+
+# 4) 写安装日志（面板诊断“安装日志”读取），记录关键路径与复制结果，便于零注入排查。
+{
+    echo "===== LockTime postinst $(date) ====="
+    echo "JBROOT=[$JBROOT]"
+    echo "DL=$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+    echo "TI=$JBROOT/usr/lib/TweakInject"
+    for p in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.dylib" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.plist" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+             "$JBROOT/usr/lib/TweakInject/LockTime.dylib" \
+             "$JBROOT/usr/lib/TweakInject/LockTime.plist" \
+             "$JBROOT/usr/lib/TweakInject/axs66.otf" \
+             "$FONT_DIR/axs66.otf"; do
+        if [ -e "$p" ]; then
+            echo "OK   $p ($(stat -f%z "$p" 2>/dev/null || stat -c%s "$p" 2>/dev/null) bytes)"
+        else
+            echo "MISS $p"
+        fi
+    done
+} >> /var/mobile/LockTime.install.log 2>/dev/null || true
+chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
 exit 0

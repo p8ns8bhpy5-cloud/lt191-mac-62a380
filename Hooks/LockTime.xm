@@ -1,5 +1,5 @@
 //
-//  LockTime.xm
+//  BigTime.xm
 //  锁屏自定义时间 / 日期 / 星期
 //  - hook 类 + 视图树遍历双保险隐藏系统时间、日期、星期
 //  - 三个独立标签，独立位置 / 字号 / 颜色，跟随锁屏动作显隐与刷新
@@ -17,6 +17,7 @@
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 #import <math.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -33,6 +34,7 @@
 // ===================== 常量 =====================
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist";
 static NSString *const kLogPath   = @"/var/mobile/LockTime.log";
+static NSString *const kArtworkLogPath = @"/var/mobile/LockTime.artwork.log";
 static NSString *const kFontsDir  = @"/var/mobile/LockTime/Fonts";
 static NSString *const kPrefsChangedNotification = @"com.xiaoyu.locktime.prefschanged";
 
@@ -41,8 +43,34 @@ static void writeLog(NSString *msg) {
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kLogPath];
-    if (fh) { [fh seekToEndOfFile]; [fh writeData:data]; }
+    if (fh) { [fh seekToEndOfFile]; [fh writeData:data]; [fh closeFile]; }
     else    { [data writeToFile:kLogPath atomically:YES]; }
+}
+
+// 封面放大诊断独立日志：不受面板“主日志末尾 40000 字节”限制，专门记录锁屏音乐/封面结构。
+// 带简单轮转（超过 256KB 保留后 128KB），避免长期运行无限增长。
+static void writeArtworkLog(NSString *msg) {
+    @try {
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        unsigned long long sz = 0;
+        if ([fm fileExistsAtPath:kArtworkLogPath]) {
+            NSDictionary *attr = [fm attributesOfItemAtPath:kArtworkLogPath error:nil];
+            sz = [attr fileSize];
+        }
+        if (sz > 512 * 1024) {
+            NSData *all = [NSData dataWithContentsOfFile:kArtworkLogPath];
+            NSUInteger keep = 256 * 1024;
+            if (all.length > keep) {
+                NSData *tail = [all subdataWithRange:NSMakeRange(all.length - keep, keep)];
+                [tail writeToFile:kArtworkLogPath atomically:YES];
+            }
+        }
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kArtworkLogPath];
+        if (fh) { [fh seekToEndOfFile]; [fh writeData:data]; [fh closeFile]; }
+        else    { [data writeToFile:kArtworkLogPath atomically:YES]; }
+    } @catch (__unused NSException *e) {}
 }
 
 // ===================== 偏好读取 =====================
@@ -75,11 +103,6 @@ static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
 static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
 static void layoutDateWeekViews(CGFloat containerW);
-
-// 时间1 激活判定：开关开启返回 1，否则 0（时间2 已独立成插件，主插件无互斥）
-static NSInteger resolveTimeActive(NSDictionary *prefs) {
-    return readInt(prefs, @"Time1Enabled", 1) ? 1 : 0;
-}
 
 // 解析一段 “FFFFFF,100” 颜色文本（逗号前六位十六进制，# 可省略；逗号后透明度 0-100，可省略默认 100）。
 // 兼容旧版独立 <Prefix>Alpha 键：文本内未带透明度时回退旧键，再回退 100。
@@ -187,31 +210,6 @@ static NSArray<NSString *> *splitPair(NSString *raw) {
     return @[a, b];
 }
 
-// 字号粗细双段（时间 6 档）：<Prefix>SizeWeight = “时钟大小,时钟粗细/分钟大小,分钟粗细”
-static void readSizeWeightPair(NSDictionary *prefs, NSString *prefix,
-                                CGFloat defSize1, NSInteger defW1, CGFloat defSize2, NSInteger defW2,
-                                CGFloat *outSize1, NSInteger *outW1, CGFloat *outSize2, NSInteger *outW2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@SizeWeight", prefix]]);
-    parseSizeWeight(parts[0], defSize1, defW1, 6, outSize1, outW1);
-    parseSizeWeight(parts[1], defSize2, defW2, 6, outSize2, outW2);
-}
-
-// 颜色双段：<Prefix>ColorHex = “时钟hex,时钟alpha/分钟hex,分钟alpha”
-static void readHexColorPair(NSDictionary *prefs, NSString *prefix,
-                             UIColor **out1, UIColor **out2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@ColorHex", prefix]]);
-    *out1 = parseHexColor(parts[0], prefs, prefix);
-    *out2 = parseHexColor(parts[1], prefs, prefix);
-}
-
-// 字体双段：<Prefix>Font = “时钟字体文件/分钟字体文件”，留空系统字体
-static void readFontPair(NSDictionary *prefs, NSString *prefix,
-                         NSString **out1, NSString **out2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@Font", prefix]]);
-    *out1 = parts[0].length ? parts[0] : @"";
-    *out2 = parts[1].length ? parts[1] : @"";
-}
-
 // ===================== 自定义字体注册与解析 =====================
 // 日期 / 星期 / 自定义标签字重档位（数字输入 1-4，默认 4）：1 细体 2 常规 3 中等 4 粗体
 static CGFloat weightValue(NSInteger n) {
@@ -220,19 +218,6 @@ static CGFloat weightValue(NSInteger n) {
         case 2: return UIFontWeightRegular;
         case 3: return UIFontWeightMedium;
         case 4:
-        default: return UIFontWeightBold;
-    }
-}
-
-// 时间标签 6 档字重（1 细体 2 常规 3 中等 4 半粗 5 粗体[默认] 6 特粗），越界回退 5
-static CGFloat weightValueTime6(NSInteger n) {
-    switch (n) {
-        case 1: return UIFontWeightThin;
-        case 2: return UIFontWeightRegular;
-        case 3: return UIFontWeightMedium;
-        case 4: return UIFontWeightSemibold;
-        case 6: return UIFontWeightHeavy;
-        case 5:
         default: return UIFontWeightBold;
     }
 }
@@ -307,11 +292,360 @@ static UIFont *resolveLabelFont(NSDictionary *prefs, NSString *prefix, CGFloat s
     return fontForFileWeight(fontFile, size, weightValue(weightIdx));
 }
 
+// ===================== 时间1（普通自定义时间）双段解析（合并自 LockTime v1.1.0-6） =====================
+// 时间标签 6 档字重（1 细体 2 常规 3 中等 4 半粗 5 粗体[默认] 6 特粗），越界回退 5
+static CGFloat weightValueTime6(NSInteger n) {
+    switch (n) {
+        case 1: return UIFontWeightThin;
+        case 2: return UIFontWeightRegular;
+        case 3: return UIFontWeightMedium;
+        case 4: return UIFontWeightSemibold;
+        case 6: return UIFontWeightHeavy;
+        case 5:
+        default: return UIFontWeightBold;
+    }
+}
+
 // 时间双段字体：分别传入时钟 / 分钟字体文件名，6 档字重
 static UIFont *resolveTimeLabelFontFile(NSString *fontFile, CGFloat size, NSInteger weightIdx) {
     if (weightIdx < 1 || weightIdx > 6) weightIdx = 5;
     return fontForFileWeight(fontFile, size, weightValueTime6(weightIdx));
 }
+
+// 字号粗细双段（时间 6 档）：<Prefix>SizeWeight = “时钟大小,时钟粗细/分钟大小,分钟粗细”
+static void readSizeWeightPair(NSDictionary *prefs, NSString *prefix,
+                                CGFloat defSize1, NSInteger defW1, CGFloat defSize2, NSInteger defW2,
+                                CGFloat *outSize1, NSInteger *outW1, CGFloat *outSize2, NSInteger *outW2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@SizeWeight", prefix]]);
+    parseSizeWeight(parts[0], defSize1, defW1, 6, outSize1, outW1);
+    parseSizeWeight(parts[1], defSize2, defW2, 6, outSize2, outW2);
+}
+
+// 颜色双段：<Prefix>ColorHex = “时钟hex,时钟alpha/分钟hex,分钟alpha”
+static void readHexColorPair(NSDictionary *prefs, NSString *prefix,
+                             UIColor **out1, UIColor **out2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@ColorHex", prefix]]);
+    *out1 = parseHexColor(parts[0], prefs, prefix);
+    *out2 = parseHexColor(parts[1], prefs, prefix);
+}
+
+// 字体双段：<Prefix>Font = “时钟字体文件/分钟字体文件”，留空系统字体
+static void readFontPair(NSDictionary *prefs, NSString *prefix,
+                         NSString **out1, NSString **out2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@Font", prefix]]);
+    *out1 = parts[0].length ? parts[0] : @"";
+    *out2 = parts[1].length ? parts[1] : @"";
+}
+
+// 时间模式三态（时间1 / 时间2 互锁）：
+//   0 = 都关闭（恢复原生时间）；1 = 时间1（LockTime 普通自定义时间）；2 = 时间2（axs66 可变字体大时间）。
+// 面板开关已保证互斥；此处兜底归一化：若 plist 异常导致两者都开，优先时间2（新功能），
+// 升级老用户（Time2Enabled 键缺失，默认 0）会稳定落在时间1，不会突然跳样式。
+static NSInteger resolveTimeMode(NSDictionary *prefs) {
+    BOOL t1 = readInt(prefs, @"Time1Enabled", 1) != 0;
+    BOOL t2 = readInt(prefs, @"Time2Enabled", 0) != 0;
+    if (t2) return 2;
+    if (t1) return 1;
+    return 0;
+}
+
+// ===================== BigTime 可变字体拉长引擎（axs66.otf HGHT/wdth/wght） =====================
+// 设计原则（真机验证过的坑）：
+//  1) 不硬编码轴 ID，运行时用 axis tag（HGHT/wdth/wght）在 CTFontCopyVariationAxes 里匹配；
+//  2) 每个轴的用户值先按该轴 min/default/max 夹紧，避免越界导致字体回退；
+//  3) 用 CTFontDescriptorCreateCopyWithVariation 生成变体描述符，再 UIFont fontWithDescriptor:size:；
+//  4) 任何一步失败都回退到系统字体，绝不让 hook 崩溃；
+//  5) 内置 axs66.otf 由 postinst 从 DynamicLibraries 复制到 /var/mobile/LockTime/Fonts，
+//     这里同时兼容直接从 dylib 同目录 / 资源目录加载，避免复制时序问题。
+
+static NSString *const kBTBuiltinFontName = @"axs66.otf";
+static NSString *const kBTFontPostScriptName = @"SFAdaptiveSoftNumeric-hg100wd";
+
+// 缓存：已注册的内置字体 URL / 轴信息
+static NSURL *gBTFontURL = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gBTAxes = nil; // axisIdentifier -> axis dict
+static BOOL gBTFontRegistered = NO;
+
+static NSString *BTTagToString(uint32_t tag) {
+    char s[5] = {0};
+    s[0] = (tag >> 24) & 0xFF; s[1] = (tag >> 16) & 0xFF;
+    s[2] = (tag >> 8) & 0xFF;  s[3] = tag & 0xFF;
+    return [NSString stringWithUTF8String:s];
+}
+
+// 在多个候选位置寻找 axs66.otf（字体库目录、dylib 同目录、bundle 资源）
+static NSURL *BTFindBuiltinFont(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    [candidates addObject:[kFontsDir stringByAppendingPathComponent:kBTBuiltinFontName]];
+    // dylib 自身所在目录（DynamicLibraries / TweakInject）
+    Dl_info info;
+    if (dladdr((void *)&BTFindBuiltinFont, &info) && info.dli_fname) {
+        NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
+        NSString *dir = [dylibPath stringByDeletingLastPathComponent];
+        [candidates addObject:[dir stringByAppendingPathComponent:kBTBuiltinFontName]];
+        [candidates addObject:[dir stringByAppendingPathComponent:@"LockTime.bundle/axs66.otf"]];
+    }
+    // 主 bundle / 插件 bundle 资源
+    NSString *res = [[NSBundle mainBundle] pathForResource:@"axs66" ofType:@"otf"];
+    if (res) [candidates addObject:res];
+    for (NSString *p in candidates) {
+        if ([fm fileExistsAtPath:p]) return [NSURL fileURLWithPath:p];
+    }
+    return nil;
+}
+
+// 注册内置字体并读取 fvar 轴；返回 YES 表示可用
+static BOOL BTRegisterBuiltinFont(void) {
+    if (gBTFontRegistered) return gBTFontURL != nil;
+    gBTFontRegistered = YES;
+    NSURL *url = BTFindBuiltinFont();
+    if (!url) { writeLog(@"[BT-FONT] 未找到内置 axs66.otf"); return NO; }
+    gBTFontURL = url;
+
+    CFErrorRef err = NULL;
+    Boolean ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+    if (!ok && err) {
+        // 重复注册返回 false 且无 error 属正常；有 error 才记录
+        writeLog([NSString stringWithFormat:@"[BT-FONT] 注册返回 false: %@", err]);
+        CFRelease(err);
+    }
+
+    // 用默认实例读取轴信息
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCTFontURLAttribute: url });
+    if (!desc) return NO;
+    CTFontRef ct = CTFontCreateWithFontDescriptor(desc, 12.0, NULL);
+    if (ct) {
+        CFArrayRef axes = CTFontCopyVariationAxes(ct);
+        if (axes) {
+            gBTAxes = [NSMutableDictionary dictionary];
+            CFIndex n = CFArrayGetCount(axes);
+            for (CFIndex i = 0; i < n; i++) {
+                CFDictionaryRef ax = (CFDictionaryRef)CFArrayGetValueAtIndex(axes, i);
+                NSNumber *ident = (__bridge NSNumber *)CFDictionaryGetValue(ax, kCTFontVariationAxisIdentifierKey);
+                // CoreText 轴 identifier 的低 32 位即 FourCC tag（HGHT/wdth/wght）。
+                // 兼容个别实现把 tag 放在高 32 位的情况，两个位置都尝试转成字符串匹配。
+                uint64_t raw = ident.unsignedLongLongValue;
+                uint32_t lo = (uint32_t)(raw & 0xFFFFFFFFULL);
+                uint32_t hi = (uint32_t)((raw >> 32) & 0xFFFFFFFFULL);
+                NSString *tagStr = BTTagToString(lo);
+                if (![tagStr length] || [tagStr isEqualToString:@"\0\0\0\0"]) tagStr = BTTagToString(hi);
+                NSMutableDictionary *rec = [NSMutableDictionary dictionaryWithDictionary:(__bridge NSDictionary *)ax];
+                rec[@"__tag"] = tagStr;
+                if (ident) gBTAxes[ident] = rec;
+                writeLog([NSString stringWithFormat:@"[BT-FONT] 轴 tag=%@ id=%@ min=%@ def=%@ max=%@",
+                          tagStr, ident,
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisMinimumValueKey),
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisDefaultValueKey),
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisMaximumValueKey)]);
+            }
+            CFRelease(axes);
+        }
+        CFRelease(ct);
+    }
+    CFRelease(desc);
+    writeLog([NSString stringWithFormat:@"[BT-FONT] 内置字体就绪 url=%@ axes=%lu", url.path, (unsigned long)gBTAxes.count]);
+    return gBTFontURL != nil;
+}
+
+// 按 tag（HGHT/wdth/wght）找轴的 identifier
+static NSNumber *BTFindAxisId(NSString *tag) {
+    for (NSNumber *ident in gBTAxes) {
+        NSDictionary *rec = gBTAxes[ident];
+        if ([rec[@"__tag"] isEqualToString:tag]) return ident;
+    }
+    return nil;
+}
+
+// 夹紧到轴范围；轴缺失时用传入的 fallback 范围（default 仅用于语义完整，夹紧只看 min/max）
+static CGFloat BTClampAxis(NSString *tag, CGFloat value, CGFloat fallbackMin, CGFloat fallbackDef, CGFloat fallbackMax) {
+    (void)fallbackDef;
+    NSNumber *ident = BTFindAxisId(tag);
+    NSDictionary *rec = ident ? gBTAxes[ident] : nil;
+    CGFloat mn = fallbackMin, mx = fallbackMax;
+    if (rec) {
+        NSNumber *a = rec[(__bridge NSString *)kCTFontVariationAxisMinimumValueKey];
+        NSNumber *c = rec[(__bridge NSString *)kCTFontVariationAxisMaximumValueKey];
+        if (a) mn = a.doubleValue;
+        if (c) mx = c.doubleValue;
+    }
+    if (value < mn) value = mn;
+    if (value > mx) value = mx;
+    return value;
+}
+
+// 构造 axs66 可变字体：height=HGHT 高度轴(100~500)，width=wdth(60~100)，weight=wght(1~1000)
+// size 为字号；返回 nil 表示不可用（调用方回退）。
+static UIFont *BTMakeVariableFont(CGFloat size, CGFloat height, CGFloat width, CGFloat weight) {
+    if (!BTRegisterBuiltinFont()) return nil;
+    if (size <= 0) size = 84;
+
+    // 先取默认描述符（URL 方式），再逐轴叠加 variation。
+    // 注意：iPhoneOS16.5 SDK 的 CTFontDescriptorCreateCopyWithVariation 是“逐轴”签名
+    //   (original, CFNumberRef axisIdentifier, CGFloat value)，一次设一个轴，需链式调用。
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCTFontURLAttribute: gBTFontURL });
+    if (!desc) return nil;
+
+    // 依次对 HGHT / wdth / wght 三个轴做 copy-with-variation；任一轴缺失则跳过该轴。
+    struct BTAxisReq { NSString *tag; CGFloat value; CGFloat mn, def, mx; };
+    struct BTAxisReq reqs[3] = {
+        { @"HGHT", height, 100, 100, 500 },   // 高度轴（拉长核心）
+        { @"wdth", width,  60,  100, 100 },   // 宽度轴（物理只能收窄 60~100）
+        { @"wght", weight, 1,   400, 1000 },  // 粗细轴
+    };
+    for (int i = 0; i < 3; i++) {
+        NSNumber *axisId = BTFindAxisId(reqs[i].tag);
+        if (!axisId) continue;
+        CGFloat v = BTClampAxis(reqs[i].tag, reqs[i].value, reqs[i].mn, reqs[i].def, reqs[i].mx);
+        CTFontDescriptorRef next = CTFontDescriptorCreateCopyWithVariation(
+            desc, (__bridge CFNumberRef)axisId, v);
+        CFRelease(desc);
+        if (!next) { desc = NULL; break; }
+        desc = next;
+    }
+    if (!desc) return nil;
+
+    UIFont *font = [UIFont fontWithDescriptor:(__bridge UIFontDescriptor *)desc size:size];
+    CFRelease(desc);
+    if (!font) {
+        // 描述符变体失败，回退 PostScript 名默认实例
+        font = [UIFont fontWithName:kBTFontPostScriptName size:size];
+    }
+    return font;
+}
+
+// 用 CoreText 实测变体字体在代表性字符串（覆盖全部数字+冒号）下的实际字形边界。
+// 关键：HGHT 轴拉高时字形主要向基线下方延伸，UIFont.lineHeight 在个别 iOS 版本上
+// 不随 variation 刷新，直接用 CTFontGetBoundingRectsForGlyphs 量真实 bbox 最可靠。
+// outMinY/outMaxY 为相对基线的上下边界（pt，基线 y=0）；返回字形总高。
+static CGFloat BTMeasureGlyphBounds(UIFont *font, CGFloat *outMinY, CGFloat *outMaxY) {
+    if (outMinY) *outMinY = 0;
+    if (outMaxY) *outMaxY = 0;
+    if (!font) return 0;
+    CTFontRef ct = (__bridge CTFontRef)font;
+    NSString *sample = @"00:00";
+    NSUInteger len = sample.length;
+    unichar chars[16];
+    CGGlyph glyphs[16];
+    [sample getCharacters:chars range:NSMakeRange(0, len)];
+    if (!CTFontGetGlyphsForCharacters(ct, chars, glyphs, len)) return 0;
+    CGRect rects[16];
+    CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, glyphs, rects, len);
+    CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < len; i++) {
+        if (rects[i].size.height <= 0) continue;
+        minY = MIN(minY, CGRectGetMinY(rects[i]));
+        maxY = MAX(maxY, CGRectGetMaxY(rects[i]));
+    }
+    if (minY == CGFLOAT_MAX) return 0;
+    if (outMinY) *outMinY = minY;
+    if (outMaxY) *outMaxY = maxY;
+    return maxY - minY;
+}
+
+static CGFloat BTMeasureGlyphHeight(UIFont *font) {
+    return BTMeasureGlyphBounds(font, NULL, NULL);
+}
+
+// 按轴上限 HGHT=500 实测最大字形高度（只与字号有关，按字号缓存）。
+// 用途：label 容器高度固定按“字体最大值”预留，用户把 HGHT 拉到任意值（含 500）都绝不裁切。
+static CGFloat BTMaxGlyphHeight(CGFloat size) {
+    static CGFloat cachedSize = -1.0;
+    static CGFloat cachedH = 0.0;
+    if (cachedH > 0.0 && fabs(cachedSize - size) < 0.5) return cachedH;
+    UIFont *mf = BTMakeVariableFont(size, 500.0, 100.0, 400.0);
+    CGFloat h = BTMeasureGlyphHeight(mf);
+    if (h <= 0.0) h = size * 3.7;   // 实测 axs66 HGHT=500 ≈ 3.57em，兜底留余量
+    cachedSize = size;
+    cachedH = h;
+    return h;
+}
+
+// 时间专用视图：CoreText 自绘，彻底绕开 UILabel 行盒垂直居中。
+//  背景：axs66 的 HGHT 轴围绕 baseline（≈字形顶）向下拉长，字形顶在 100~500 间几乎不动，
+//  但 font.lineHeight 随 HGHT 暴涨（120pt 下约 143→478pt）。若用 UILabel，文字会在巨大行盒里
+//  被垂直居中，baseline 随 HGHT 漂移，视觉上变成“上下一起缩、往中间收”。
+//  做法：每次渲染把 baseline 锚定到固定的“字形顶”（btTopInBounds + 实测字形顶相对 baseline），
+//  于是任意 HGHT 下字形视觉顶部都钉在同一 y，只有底部随 HGHT 收放；水平按 CTLine 宽度居中，
+//  wdth 变化时以顶部中点为中心向左右对称扩散。
+@interface BTTimeLabel : UILabel
+@property (nonatomic, copy) NSString *btText;
+@property (nonatomic, strong) UIFont *btFont;
+@property (nonatomic, strong) UIColor *btColor;
+@property (nonatomic, assign) CGFloat btTopInBounds;   // 字形视觉顶相对 bounds 顶的固定偏移
+@property (nonatomic, assign) CGFloat btTopRelBaseline; // 当前字体字形顶相对 baseline（CT 坐标，正）
+@end
+@implementation BTTimeLabel
+@synthesize btText = _btText, btFont = _btFont, btColor = _btColor,
+            btTopInBounds = _btTopInBounds, btTopRelBaseline = _btTopRelBaseline;
+- (void)setBtText:(NSString *)btText {
+    _btText = [btText copy];
+    [self setNeedsDisplay];
+}
+- (void)setBtFont:(UIFont *)btFont {
+    _btFont = btFont;
+    [self setNeedsDisplay];
+}
+- (void)setBtColor:(UIColor *)btColor {
+    _btColor = btColor;
+    [self setNeedsDisplay];
+}
+- (void)setBtTopInBounds:(CGFloat)btTopInBounds {
+    _btTopInBounds = btTopInBounds;
+    [self setNeedsDisplay];
+}
+- (void)setBtTopRelBaseline:(CGFloat)btTopRelBaseline {
+    _btTopRelBaseline = btTopRelBaseline;
+    [self setNeedsDisplay];
+}
+// 让 UILabel 传给 drawTextInRect: 的 rect 始终是整个 bounds（默认会按 lineHeight 缩成行盒，
+// 导致 baseline 计算用错高度）。
+- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)numberOfLines {
+    // 时间1（普通自定义时间）未走可变字体自绘时，完全交回 UILabel 原生布局，保证与 v1.1.0-6 一致
+    if (self.btText.length == 0 || !self.btFont)
+        return [super textRectForBounds:bounds limitedToNumberOfLines:numberOfLines];
+    (void)numberOfLines;
+    return bounds;
+}
+// UILabel 官方自定义文字绘制入口（比重写 drawRect: 可靠，UILabel 专用 layer 也会调用）。
+// 时间2（axs66 可变字体）：不调用 super，避免 UILabel 用 .text 再画一遍造成重影，文字由 CoreText 按固定 baseline 绘制。
+// 时间1（普通自定义时间）：btText/btFont 为空，回退 super 走原生 .text/.font 绘制。
+- (void)drawTextInRect:(CGRect)rect {
+    if (self.btText.length == 0 || !self.btFont) {
+        [super drawTextInRect:rect];
+        return;
+    }
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    // UIKit 坐标（左上原点）转 CoreText 坐标（左下原点）
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0, rect.size.height);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+
+    NSDictionary *attrs = @{
+        (id)kCTFontAttributeName: self.btFont,   // UIFont 与 CTFont toll-free bridged，直接传
+        (id)kCTForegroundColorAttributeName: (__bridge id)(self.btColor ?: [UIColor whiteColor]).CGColor
+    };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:self.btText attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!line) { CGContextRestoreGState(ctx); return; }
+
+    CGFloat lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CGFloat x = (rect.size.width - lineW) * 0.5;   // 水平居中（wdth 变化时向左右对称扩散）
+    // baseline 锚定：字形视觉顶 = btTopInBounds（UIKit 坐标，距 bounds 顶）。
+    // CT 坐标下 baseline.y = boundsHeight - topInBounds - topRelBaseline。
+    CGFloat topRel = self.btTopRelBaseline > 0.0 ? self.btTopRelBaseline : self.btFont.ascender;
+    CGFloat baselineY = rect.size.height - self.btTopInBounds - topRel;
+    // CTLineDraw 只接收 line/context，绘制起点由 text position 决定
+    CGContextSetTextPosition(ctx, x, baselineY);
+    CTLineDraw(line, ctx);
+    CFRelease(line);
+    CGContextRestoreGState(ctx);
+}
+@end
 
 // ===================== 全局视图状态 =====================
 static UIView   *gContainer   = nil;
@@ -355,6 +689,167 @@ static UILabel  *gLunarLabel = nil;
 // 农历文本缓存（每分钟刷新，避免重复换算）
 static NSString *gCachedLunarText = @"";
 static NSInteger gCachedLunarDay = -1;
+
+// ===================== BigTime 时间渲染缓存 + 通知/音乐回缩状态机 =====================
+// applyStyles 读取偏好后写入 gBT* 缓存；回缩动画每帧只改 HGHT/topY 并复用缓存，避免动画中读 plist。
+static CGFloat   gBTWidth = 100.0;     // wdth 宽度轴（回缩时不变）
+static CGFloat   gBTWeight = 400.0;    // wght 粗细轴（回缩时不变）
+static CGFloat   gBTSize = 84.0;       // 字号（回缩时不变——“只收长度”）
+static CGFloat   gBTCenterX = 0.5;     // 水平中心比例（回缩时不变）
+static CGFloat   gBTContainerW = 320.0;
+static UIColor  *gBTColor = nil;
+static CGFloat   gBTBaseAxis = 160.0;  // 用户偏好的基础 HGHT（未回缩）
+static CGFloat   gBTBaseTopY = 118.0;  // 用户偏好的基础顶部 Y（未回缩）
+
+// 回缩功能参数（面板可调）
+static BOOL      gShrinkEnabled = YES;
+static CGFloat   gShrinkHeight = 100.0;  // 回缩到的最短 HGHT 轴值（默认 100=收回拉长长度）
+// 碰撞式连续回缩（仿参考插件“吸铁石排斥”手感）：
+//  卡片顶部碰到时间自然底部后才开始挤压；卡片上滑多少，时间底部就连续上收多少，
+//  下滑则连续回弹；顶部始终锚定 gBTBaseTopY 不动，只收 HGHT 垂直长度。
+static const CGFloat   kBTContactGap = 0.0;    // 接触后时间底部与卡片顶部保留的间隙(pt)，0=碰到即缩
+static const double    kBTFollowLerp = 0.55;   // 有卡片时每帧逼近目标轴的比例（大=跟手，约2~3帧到位）
+static const double    kBTRelaxLerp = 0.12;    // 卡片消失后回弹到基础态的平滑比例
+static const NSTimeInterval kBTFindThrottle = 0.08; // 视图树全量扫描节流（秒），拖动时靠每帧读缓存卡片
+static const NSTimeInterval kBTRelaxDelay = 0.35;    // 卡片消失后延迟恢复（秒），防短暂消失抖动
+// 碰撞几何缓存（applyStyles 时按当前字号/轴实测）
+static CGFloat   gBTBaseGlyphH = 0.0;     // 基础 HGHT 下“00:00”实测字形高度（自然底部基准）
+static CGFloat   gBTMinGlyphH = 0.0;      // 最短 HGHT 下实测字形高度（挤压下限）
+// 回缩运行时状态
+static CGFloat   gShrinkAxis = 160.0;    // 动画当前 HGHT
+static CGFloat   gShrinkTargetAxis = 160.0; // 由卡片位置连续算出的目标 HGHT
+static CGFloat   gShrinkLastAppliedAxis = -1.0; // 上次实际渲染的轴（静止时不重复构建字体）
+static CADisplayLink *gShrinkLink = nil;
+static BOOL      gShrinkAnimating = NO;
+static NSTimeInterval gShrinkLastPoll = 0;
+static NSTimeInterval gShrinkLastFound = 0;
+static NSTimeInterval gShrinkLastScanLog = 0;
+static NSTimeInterval gShrinkLastTickLog = 0;
+static NSTimeInterval gShrinkTickHeartbeat = 0;  // v38：tick 最近一次实际执行时间（检测 CADisplayLink 被系统暂停）
+// 最近一次扫描命中的最靠上卡片（弱引用，卡片被系统释放后自动置 nil，避免野指针）
+static __weak UIView  *gShrinkCardView = nil;
+static __weak UIWindow *gShrinkCardWin = nil;
+static NSString      *gShrinkCardClass = nil;
+static CGFloat        gShrinkCardTop = CGFLOAT_MAX;
+
+// 音乐封面“点击放大”态（iOS17 锁屏点封面后封面变成大方形/全屏，时间直接缩到最短轴）。
+// 与卡片碰撞连续回缩是两个独立触发：大封面态优先级最高，目标固定为 gShrinkHeight（默认100）。
+static __weak UIView  *gArtworkView = nil;     // 锁定的封面视图（紧凑态即锁定，弱引用，每帧读实时尺寸）
+static __weak UIWindow *gArtworkWin = nil;
+static __weak UIView  *gMusicCardView = nil;   // 封面所在的音乐卡片（诊断/上下文，弱引用）
+static NSString      *gArtworkClass = nil;
+static BOOL           gArtworkBig = NO;       // 当前是否处于“大封面”态
+static CGFloat        gArtworkW = 0.0;        // 最近一次封面宽度（诊断）
+static CGFloat        gArtworkH = 0.0;        // 最近一次封面高度（诊断）
+static CGFloat        gArtworkBaseW = 0.0;    // 卡片内封面紧凑态基准宽（首次锁定/回落到小尺寸时记录）
+static CGFloat        gArtworkBaseH = 0.0;    // 卡片内封面紧凑态基准高
+static NSTimeInterval gArtworkLastLog = 0;    // 封面候选诊断日志节流
+static NSTimeInterval gArtworkLastDump = 0;   // 放大态视图树 dump 节流（每次进入放大态 dump 一次）
+static BOOL           gArtworkWasBig = NO;    // 上一轮是否处于大封面态（用于 EXPAND/COLLAPSE 边沿事件）
+static NSString      *gArtworkLastMediaSig = nil; // 上次锁屏媒体视图摘要（变化时写独立诊断文件）
+static NSString      *gArtworkLastStructSig = nil; // 上次锁屏顶层结构粗签名（兜底：类名不匹配也能触发 dump）
+static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s）
+
+// ===== v36：iOS17 全屏专辑封面/全屏通知模态的确定性状态（三重证据：真机日志+私有头+Designer 逆向）=====
+// 真机 BigTime(7).log 铁证：点音乐封面进入全屏时，锁屏出现 CSFullscreenNotificationView top=0、
+// 高=屏高，碰撞回缩曾把时间连续压到 100 并保持，退出后恢复（23:00:00~23:00:15）。
+// 该类属于 CoverSheet.framework，是 CSModalView 子类（通用全屏模态，音乐 item 也走它）。
+// 为避免“必须恰好进入某模态”的运气成分，这里同时保留：
+//  ① 视图层：全 window 扫描到的全屏模态视图（强类名 + top≈0 + 近全屏高）；
+//  ② 数据层：CSListItemManager 对 com.apple.MediaRemoteUI 音乐 item 发起的模态展示回调（点封面的系统入口）；
+//  ③ 状态层：CSCombinedListViewController.isShowingMediaControls / setNowPlayingItem。
+static __weak UIView  *gFullscreenModalView = nil;   // 当前全屏模态视图（CSFullscreenNotificationView/CSModalView）
+static __weak UIWindow *gFullscreenModalWin = nil;
+static NSString      *gFullscreenModalClass = nil;
+static NSTimeInterval gFullscreenModalLastSeen = 0;  // 最近一次在视图树见到全屏模态的时间（短暂动画/转场容忍）
+static BOOL           gMusicItemPresent = NO;        // CSListItemManager 中存在 com.apple.MediaRemoteUI 音乐 item
+static NSTimeInterval gMusicModalRequestAt = 0;      // 音乐 item 发起模态展示的时间（点封面瞬间，用于边沿触发）
+static BOOL           gMusicModalArmed = NO;         // 已请求音乐全屏模态：在全屏模态视图消失前持续保持回缩
+static NSTimeInterval gMusicNowPlayingAt = 0;       // setNowPlayingItem 最近时间
+static BOOL           gMediaControlsShowing = NO;    // isShowingMediaControls 最近值
+static NSTimeInterval gMediaControlsAt = 0;
+static NSTimeInterval gFullscreenLastLog = 0;
+static NSTimeInterval gFullscreenLostAt = 0;         // 全屏模态视图最近一次扫不到的时间（用于退出延迟判定）
+
+// ===== v37：音乐大封面/长看展开的多信号确定性检测（真机 BigTime(8).log 驱动）=====
+// v36 教训：点音乐封面在 iOS17 走“锁屏内联长看/远程场景宿主”，并不出现 CSFullscreenNotificationView；
+// 旧连续碰撞映射在 overlap=97 时只把轴压到 312.6，用户要的是大封面态直接 100。
+// 这里把 CoverSheet 进程内所有能反映“音乐展开”的系统状态全部观测起来（只读，不改系统返回值），
+// 并加严格门控的几何兜底；每个信号命中都写 [MUSIC-STATE]/[MUSIC-EXPAND]，真机一次即可校准。
+static BOOL           gMusicLongLookShowing = NO;     // CSCombinedListViewController.isPresentingNotificationInLongLook
+static NSTimeInterval gMusicLongLookAt = 0;
+static BOOL           gMusicSupplementaryShowing = NO; // CSListItemManager.isPresentingSupplementaryContent
+static NSTimeInterval gMusicSupplementaryAt = 0;
+static BOOL           gMusicAdjunctVisible = NO;      // adjunctListViewController:updatedNowPlayingVisbility:
+static NSTimeInterval gMusicAdjunctAt = 0;
+static NSInteger      gMusicActivityMode = -1;        // CSActivityItemViewController setPresentationMode: 枚举原值
+static NSTimeInterval gMusicActivityModeAt = 0;
+static long long      gMusicMediaLayout = -1;         // CSMediaControlsViewController willChangeToLayout 枚举原值
+static NSTimeInterval gMusicMediaLayoutAt = 0;
+static NSTimeInterval gMusicInteractionAt = 0;       // significantUserInteractionBeganForItem（点按音乐 item）
+static NSTimeInterval gMusicExpandLastLog = 0;
+static NSTimeInterval gMusicStructDumpAt = 0;
+static __weak UIView  *gMusicBigContentView = nil;    // 音乐大内容宿主（远程场景/展开 platter/LongLook）
+static CGFloat        gMusicBigContentW = 0.0;
+static CGFloat        gMusicBigContentH = 0.0;
+static NSTimeInterval gMusicBigContentAt = 0;
+
+// ===== v39：MRU 媒体框架进程内确定性状态（根治 v37/v38 几何误判）=====
+// 真机截图（21:56）证实：大封面是悬浮在控制条上方的远程场景图层，控制条 PLPlatterView 在
+// 大/小封面两种态下都是 ~300x137@bottom587，几何完全相同——所以 bottom/top/高度都无法区分。
+// 唯一可靠的是媒体框架自身的布局/展开状态。MRUNowPlayingViewController / MRUCoverSheetViewController
+// 作为子 VC 存在于 SpringBoard 进程（CSMediaControlsViewController 持有 _mediaRemoteViewController），
+// 其 layout(long long) / showArtworkView(BOOL) / didSelectArtworkView: 是进程内真实对象状态。
+static long long      gMRUNowPlayingLayout = LLONG_MIN; // MRUNowPlayingViewController.layout 最近值
+static NSTimeInterval gMRUNowPlayingLayoutAt = 0;
+static BOOL           gMRUShowArtwork = NO;             // MRUNowPlayingViewController.showArtworkView
+static NSTimeInterval gMRUShowArtworkAt = 0;
+static long long      gMRUCoverLayout = LLONG_MIN;      // MRUCoverSheetViewController.layout 最近值
+static NSTimeInterval gMRUCoverLayoutAt = 0;
+static NSTimeInterval gMRUArtworkTapAt = 0;            // didSelectArtworkView: 点封面瞬间
+static BOOL           gMRUExpandedContent = NO;         // didTransitionToExpandedContentMode:
+static NSTimeInterval gMRUExpandedContentAt = 0;
+static BOOL           gInlineRemoteVisible = NO;       // CSRemoteContentInlineManager.isInlineRemoteContentVisible
+static NSTimeInterval gInlineRemoteAt = 0;
+static BOOL           gModalRemoteContent = NO;        // CSCoverSheetViewController._isPresentingModalRemoteContent
+static NSTimeInterval gModalRemoteAt = 0;
+static BOOL           gMainPageLongLook = NO;          // CSMainPageContentViewController.isPresentingNotificationInLongLook
+static NSTimeInterval gMainPageLongLookAt = 0;
+static BOOL           gMainPageMediaShowing = NO;       // CSMainPageContentViewController.isShowingMediaControls
+static NSTimeInterval gMainPageMediaAt = 0;
+// v39 展开态维持：任一权威展开信号命中即置位，由“收起信号/超时”解除，避免动画中途抖动。
+static BOOL           gMusicCoverExpanded = NO;
+static NSTimeInterval gMusicCoverExpandedAt = 0;
+static NSTimeInterval gMusicCoverCollapsedAt = 0;
+static NSTimeInterval gMRUEnumDumpAt = 0;              // 运行时枚举 MRU 实例的节流
+static long long      gMRUCompactLayout = LLONG_MIN;   // 首次见到的 MRU layout（紧凑基线）
+static long long      gMRUCoverCompactLayout = LLONG_MIN;
+
+// ===== v39 几何二态稳定状态机（真机 BigTime.log 03:26:57-03:27:10 点按因果铁证）=====
+// 每次点按封面，音乐主卡宿主 CSActivityItemContentView/PLPlatterView 在两态间精确切换：
+//   · 小封面紧凑态：300x167 @ y420（卡片含小封面+歌名+进度+按钮，整体上移）→ 时间应恢复拉长 450；
+//   · 大封面展开态：300x137 @ y450（大封面独立悬浮到时间区域，底部只剩控制条，贴底）→ 时间应缩到 100。
+// 两态 bottom 都≈587（故 v38 bottom 锚点恒真、一开音乐就 100，错误）；top/height 差 30pt。
+// 动画中间态会出现 y326/y360/y376、h144/160 等，故用“候选态连续稳定 0.25s 才翻转”的迟滞状态机。
+static BOOL           gMusicGeomExpanded = NO;          // 几何判定的当前稳定态（YES=大封面→缩100）
+static BOOL           gMusicGeomCandidate = NO;        // 候选态值
+static NSInteger      gMusicGeomCandidateFrames = 0;    // 候选态连续帧数（3帧防抖）
+static CGFloat        gMusicGeomLastTop = -1.0;
+static CGFloat        gMusicGeomLastH = 0.0;
+static NSTimeInterval gMusicGeomLastLog = 0;
+
+// 按指定 HGHT 轴实测“00:00”字形高度（碰撞几何用）；失败时用与 BTApplyTimeLayout 一致的经验公式兜底。
+// 必须放在 gBTSize/gBTWidth/gBTWeight 全局声明之后。
+static CGFloat BTMeasureAxisGlyphH(CGFloat axis) {
+    if (gBTSize <= 0.0) return 0.0;
+    UIFont *f = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
+    CGFloat h = f ? BTMeasureGlyphBounds(f, NULL, NULL) : 0.0;
+    if (h <= 0.0) {
+        CGFloat factor = 0.73 + MAX(0.0, axis - 100.0) * 0.0052;
+        h = gBTSize * factor;
+    }
+    return h;
+}
 
 // ===================== 系统锁屏小组件（widget）移动状态 =====================
 // 只移动系统原生锁屏小组件/封面卡片；本插件自定义的时间/日期/星期/文本标签始终不受影响。
@@ -444,7 +939,7 @@ static BOOL matchesBatteryPercentText(NSString *s) {
     return [chargeWords containsObject:trimmed];
 }
 
-// 真机日志（LockTime(9).log，v1.0.0-28 段）实证的两个原生提示词容器：
+// 真机日志（BigTime(9).log，v1.0.0-28 段）实证的两个原生提示词容器：
 //  - CSProminentTextElementView > _UIAnimatingLabel（顶部主提示，旧父链，已能藏）
 //  - CSTeachableMomentsContainerView > UIView > SBUILegibilityLabel > UILabel（教学提示，
 //    frame 0,0 被状态栏坐标判定误排除，是“一闪而过没藏住”的主体）
@@ -643,14 +1138,20 @@ static void refreshTexts(void) {
             gHourLabel.hidden = YES;
             if (gMinuteLabel) gMinuteLabel.hidden = YES;
         } else if (gTimeActive == 1 && gTimeSplit) {
-            // 时间1 拆分：时钟 / 分钟两个独立标签，中间不显示冒号
+            // 时间1 拆分：时钟 / 分钟两个独立标签，中间不显示冒号（普通 UILabel 原生绘制，不同步 btText）
             gHourLabel.hidden = NO;
             gHourLabel.text = ltHourString();
             if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
         } else {
-            // 时间1 合并：完整时间（带冒号），分钟标签隐藏
+            // 时间1 合并（普通字体）或 时间2（axs66 可变字体）：完整时间（带冒号），分钟标签隐藏
             gHourLabel.hidden = NO;
             gHourLabel.text = ltTimeString();
+            // 仅时间2走 CoreText 自绘通道；时间1清空 btText 以回退 UILabel 原生绘制
+            if (gTimeActive == 2 && [gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+                ((BTTimeLabel *)gHourLabel).btText = gHourLabel.text;
+            } else if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+                ((BTTimeLabel *)gHourLabel).btText = nil;
+            }
             if (gMinuteLabel) gMinuteLabel.hidden = YES;
         }
     }
@@ -1072,7 +1573,7 @@ static void *kLockOriginalCenterKey = &kLockOriginalCenterKey;
 static void *kLockOriginalTransformKey = &kLockOriginalTransformKey;
 static void *kLockOriginalFrameKey = &kLockOriginalFrameKey;
 
-// 锁头视图识别：真机日志（LockTime(5).log）实证 iOS17 真实类为 SBUIProudLockIconView；
+// 锁头视图识别：真机日志（BigTime(5).log）实证 iOS17 真实类为 SBUIProudLockIconView；
 // 其余为候选兜底。排除锁屏大容器 / 控制器。
 static BOOL isLockGlyphClass(UIView *v) {
     NSString *cls = NSStringFromClass([v class]);
@@ -1337,6 +1838,23 @@ static void layoutDateWeekViews(CGFloat containerW) {
     }
 }
 
+// 沿锚点到 window 的祖先链，关闭所有 clipsToBounds=YES 的视图，避免高 HGHT 字形被系统视图裁掉。
+// 返回被关闭裁剪的视图类名列表（用于诊断）。只改裁剪标志、不改 frame/布局，锁屏视图重建后会重新创建。
+static NSString *BTUnclipAnchorChain(UIView *anchor) {
+    NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    UIView *cur = anchor;
+    NSInteger depth = 0;
+    while (cur && depth < 14) {
+        if (cur.clipsToBounds) {
+            [changed addObject:[NSString stringWithFormat:@"%@(d%ld)", NSStringFromClass([cur class]), (long)depth]];
+            cur.clipsToBounds = NO;
+        }
+        cur = cur.superview;
+        depth++;
+    }
+    return changed.count ? [changed componentsJoinedByString:@","] : @"none";
+}
+
 static void ensureContainer(void) {
     if (gContainer) return;
 
@@ -1355,7 +1873,14 @@ static void ensureContainer(void) {
     gContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [anchor addSubview:gContainer];
 
-    gHourLabel = makeLabel();
+    // 关闭锚点到 window 链上的裁剪，防止高 HGHT 字形被系统视图边界切掉
+    NSString *unclipped = BTUnclipAnchorChain(anchor);
+
+    gHourLabel = [[BTTimeLabel alloc] init];   // 时间专用：顶部对齐 + 实测高度防裁切
+    gHourLabel.backgroundColor = [UIColor clearColor];
+    gHourLabel.textColor = [UIColor whiteColor];
+    gHourLabel.adjustsFontSizeToFitWidth = NO;
+    gHourLabel.textAlignment = NSTextAlignmentCenter;
     gMinuteLabel = makeLabel();
     gDateLabel = makeLabel();
     gWeekLabel = makeLabel();
@@ -1369,11 +1894,12 @@ static void ensureContainer(void) {
     [gContainer addSubview:gCustomLabel];
 
     writeLog([NSString stringWithFormat:
-        @"[OK]%s anchor=%@ window=%@ bounds=%@\n  anchor chain=%@",
+        @"[OK]%s anchor=%@ window=%@ bounds=%@ unclipped=%@\n  anchor chain=%@",
         fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
         NSStringFromClass([anchor class]),
         NSStringFromClass([anchor.window class]),
         NSStringFromCGRect(anchor.bounds),
+        unclipped,
         describeViewChain(anchor)]);
 }
 
@@ -1391,10 +1917,1874 @@ static void relinkIfNeeded(void) {
     gContainer.frame = [UIScreen mainScreen].bounds;
     gContainer.clipsToBounds = NO;
     [anchor addSubview:gContainer];
+    NSString *unclipped = BTUnclipAnchorChain(anchor);
     writeLog([NSString stringWithFormat:
-        @"[RELINK]%s anchor=%@ window=%@",
+        @"[RELINK]%s anchor=%@ window=%@ unclipped=%@",
         fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
-        NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class])]);
+        NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class]), unclipped]);
+}
+
+// ===================== BigTime 时间渲染（applyStyles 与回缩动画共用） =====================
+// 用指定 HGHT 轴与顶部 Y 渲染时间 label；宽度/粗细/字号/水平中心/颜色/容器宽用 gBT* 缓存。
+// 回缩动画每帧只改 axis/topY，其余参数保持不变——即“只收缩垂直长度，宽度/粗细/字号不动”。
+static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
+    if (!gHourLabel || !gContainer) return;
+    CGFloat containerW = gBTContainerW > 0.0 ? gBTContainerW : gContainer.bounds.size.width;
+    if (containerW <= 0.0) containerW = [UIScreen mainScreen].bounds.size.width;
+
+    UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
+    if (!vf) vf = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
+    gHourLabel.font = vf;   // 保留，供诊断日志读取 fontName/lineHeight
+    gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
+    gHourLabel.textColor = gBTColor ?: [UIColor whiteColor];
+    gHourLabel.textAlignment = NSTextAlignmentCenter;
+    gHourLabel.clipsToBounds = NO;
+    gHourLabel.backgroundColor = [UIColor clearColor];
+
+    // 关键：label 顶部 y 与高度都固定（高度按 HGHT=500 最大字形预留，防裁切），
+    // 回缩时只改 axis，绝不改 frame.y / frame.height —— 顶部位置恒定。
+    CGFloat cx = gBTCenterX * containerW;
+    CGFloat maxGlyphH = BTMaxGlyphHeight(gBTSize);
+    CGFloat labelH = ceil(maxGlyphH * 1.10 + gBTSize * 0.20);
+    CGFloat labelX = cx - containerW / 2.0;
+    gHourLabel.frame = CGRectMake(labelX, topY, containerW, labelH);
+
+    // CoreText 自绘：baseline 锚定固定字形顶。
+    // 字形顶相对 baseline 在各 HGHT 下几乎不变（axs66 围绕 baseline 向下拉长），
+    // 故 btTopInBounds 取一个固定小内边距，配合当前 axis 的 topRelBaseline 反算 baselineY，
+    // 使任意 HGHT 下字形视觉顶都钉在 label 顶部同一位置，只有底部随 HGHT 上收/下放。
+    if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+        BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
+        // 复用上面已构建的 vf 实测字形顶相对 baseline（maxY），避免重复建字体
+        CGFloat mn = 0.0, mx = 0.0;
+        CGFloat measured = BTMeasureGlyphBounds(vf, &mn, &mx);
+        CGFloat topRel = (measured > 0.0 && mx > 0.0) ? mx : gBTSize * 0.715;
+        tl.btFont = vf;
+        tl.btColor = gBTColor ?: [UIColor whiteColor];
+        tl.btTopInBounds = gBTSize * 0.04;   // 字形顶距 label 顶的固定视觉内边距
+        tl.btTopRelBaseline = topRel;
+        if (tl.btText.length == 0) tl.btText = gHourLabel.text ?: @"";
+        [tl setNeedsDisplay];
+    }
+}
+
+// ===================== 通知 / 音乐播放器出现时：时间高度回缩状态机 =====================
+// 检测：锁屏 window 视图树递归找“通知卡片”或“音乐媒体控件”（不依赖私有数据模型，只看视图几何/类名）。
+// 动画：CADisplayLink 指数插值 HGHT 轴与顶部 Y，平滑收缩/恢复；到达目标后暂停省电。
+// 触发：gTimer 0.12s tick 内 0.2s 节流轮询 + 现有通知布局 hook 回调（BTShrinkSchedulePoll）。
+
+// CADisplayLink 的 target 必须是 ObjC 对象，用一个轻量驱动类转发到 C 函数。
+static void BTShrinkTick(CADisplayLink *link);
+
+@interface BTShrinkDriver : NSObject
++ (instancetype)shared;
+- (void)tick:(CADisplayLink *)link;
+@end
+@implementation BTShrinkDriver
++ (instancetype)shared {
+    static BTShrinkDriver *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[BTShrinkDriver alloc] init]; });
+    return inst;
+}
+- (void)tick:(CADisplayLink *)link { BTShrinkTick(link); }
+@end
+
+static UIWindow *BTFindKeyWindow(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w) return w;
+            }
+        }
+    }
+    return nil;
+}
+
+// 枚举当前所有 scene 的所有 window（封面放大态理论上在锁屏 window，但兜底扫全部，防止独立 window 漏检）
+static NSArray<UIWindow *> *BTAllWindows(void) {
+    NSMutableArray *arr = [NSMutableArray array];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w && ![arr containsObject:w]) [arr addObject:w];
+            }
+        }
+    }
+    return arr;
+}
+
+// 所有 window 概览（类名/frame/key/hidden），放大事件时写入日志，确认封面到底在哪个 window。
+static NSString *BTAllWindowsOverview(void) {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (UIWindow *w in BTAllWindows()) {
+        [parts addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+            NSStringFromClass(w.class), w.bounds.size.width, w.bounds.size.height,
+            w.bounds.origin.x, w.bounds.origin.y,
+            w.isKeyWindow ? @"/key" : @"", w.hidden ? @"/HID" : @""]];
+    }
+    return [parts componentsJoinedByString:@" || "];
+}
+
+// 递归扫描：命中通知卡片/音乐控件返回 YES；outTop 输出最靠上命中视图相对 window 的顶部 y，
+// outClass 输出其类名，outView 输出该视图引用（供每帧直接读实时 frame，实现拖动跟手）。
+static BOOL BTShrinkScanView(UIView *view, UIWindow *win, CGFloat *outTop, NSString **outClass, UIView **outView) {
+    if (!view) return NO;
+    NSString *cn = NSStringFromClass(view.class) ?: @"";
+    BOOL isNotif = [cn containsString:@"Notification"] || [cn containsString:@"Platter"] ||
+                   [cn containsString:@"LongLook"] || [cn containsString:@"ShortLook"] ||
+                   [cn containsString:@"NotificationBanner"];
+    BOOL isMedia = [cn containsString:@"MediaControls"] || [cn containsString:@"NowPlaying"] ||
+                   [cn containsString:@"PlayingView"] || [cn containsString:@"MediaPlayer"];
+    // 排除列表/控制器/封面容器本身（它们类名也含 Notification，但不是卡片）
+    BOOL isContainer = [cn containsString:@"ListView"] || [cn containsString:@"ListViewController"] ||
+                       [cn containsString:@"CoverSheet"] || [cn containsString:@"NotificationList"];
+    BOOL hit = NO;
+    if ((isNotif || isMedia) && !isContainer &&
+        view.bounds.size.width > 120.0 && view.bounds.size.height > 40.0 &&
+        !view.hidden && view.alpha > 0.05 && view.window) {
+        CGRect r = [view convertRect:view.bounds toView:win];
+        if (CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < win.bounds.size.height) {
+            CGFloat top = CGRectGetMinY(r);
+            if (outTop && top < *outTop) {
+                *outTop = top;
+                if (outClass) *outClass = cn;
+                if (outView) *outView = view;
+            }
+            hit = YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BTShrinkScanView(sub, win, outTop, outClass, outView)) hit = YES;
+    }
+    return hit;
+}
+
+// v36：全屏模态扫描（CSFullscreenNotificationView / CSModalView 体系）。
+// 真机证据：点锁屏音乐封面进入全屏专辑封面时，CoverSheet 呈现 CSFullscreenNotificationView（CSModalView 子类），
+// 其 frame 相对 SBCoverSheetWindow 为 top=0、高≈屏高；旧版碰撞扫描曾据此把时间压到 100。
+// 严格门控（防 v28 壁纸误判）：
+//   ① 强类名：CSFullscreenNotificationView / CSModalView / CSModalPresentationViewController 的 view；
+//   ② 几何：相对所在 window 的 minY ≤ 8pt（顶部钉死）、高度 ≥ 屏高 80%、宽度 ≥ 屏宽 70%；
+//   ③ 可见：!hidden、alpha>0.05、有 window；
+//   ④ window 必须是锁屏窗口（SBCoverSheetWindow / 含 CoverSheet 的 window），壁纸/主屏/控制中心等噪声 window 直接排除。
+// 返回 YES 时 outView/outWin/outClass 输出最符合条件的一个（取面积最大）。
+static BOOL BTShrinkScanFullscreenModal(UIWindow *win, UIView **outView, UIWindow **outWin, NSString **outClass) {
+    if (!win || win.hidden || win.alpha <= 0.05 || !win.rootViewController.view) return NO;
+    NSString *wcn = NSStringFromClass(win.class) ?: @"";
+    // 只在锁屏/封面窗口找全屏模态；壁纸安全窗、主屏、控制中心、状态栏、键盘、切换器等一律不扫
+    BOOL isCoverWin = [wcn containsString:@"CoverSheet"] || [wcn containsString:@"LockScreen"] ||
+                      [wcn containsString:@"SBDashBoard"];
+    if (!isCoverWin) return NO;
+
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+    NSString *bestClass = nil;
+    CGFloat screenW = win.bounds.size.width > 0 ? win.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    CGFloat screenH = win.bounds.size.height > 0 ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+
+    // 迭代栈遍历（避免递归 block 自捕获在 CI -Werror,-Wuninitialized 下失败）
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win.rootViewController.view];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v) continue;
+        @autoreleasepool {
+            NSString *cn = NSStringFromClass(v.class) ?: @"";
+            BOOL strong = [cn isEqualToString:@"CSFullscreenNotificationView"] ||
+                          [cn isEqualToString:@"CSModalView"] ||
+                          [cn containsString:@"CSFullscreenNotification"];
+            if (strong && !v.hidden && v.alpha > 0.05 && v.window) {
+                CGRect r = [v convertRect:v.bounds toView:win];
+                BOOL topPinned = CGRectGetMinY(r) <= 8.0;
+                BOOL tallEnough = CGRectGetHeight(r) >= screenH * 0.80;
+                BOOL wideEnough = CGRectGetWidth(r) >= screenW * 0.70;
+                BOOL onScreen = CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < screenH;
+                if (topPinned && tallEnough && wideEnough && onScreen) {
+                    CGFloat area = CGRectGetWidth(r) * CGRectGetHeight(r);
+                    if (area > bestArea) {
+                        bestArea = area; best = v; bestClass = cn;
+                    }
+                }
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    if (best) {
+        if (outView) *outView = best;
+        if (outWin) *outWin = win;
+        if (outClass) *outClass = bestClass;
+        return YES;
+    }
+    return NO;
+}
+
+// v36：安全读取 CSListItem.groupingIdentifier（私有头未导入，用 performSelector 动态调用，
+// 避免 “no known instance method” 编译错误；respondsToSelector + @try 双保险，绝不崩溃）。
+static NSString *BTSafeGroupingIdentifier(id item) {
+    if (!item || ![item respondsToSelector:@selector(groupingIdentifier)]) return nil;
+    @try {
+        id gid = [item performSelector:@selector(groupingIdentifier)];
+        if ([gid isKindOfClass:[NSString class]]) return gid;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// 判断类名是否为“音乐/媒体容器”（用于把容器内的大图片视图识别为封面）
+static BOOL BTIsMediaContainerClass(NSString *cn) {
+    return [cn containsString:@"Platter"] || [cn containsString:@"MediaControls"] ||
+           [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+           [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"] ||
+           [cn containsString:@"Artwork"] || [cn containsString:@"AlbumArt"] ||
+           [cn containsString:@"Music"];
+}
+
+// 干扰类：控制中心/键盘/系统输入/我们自建的时间标签/桌面图标，绝不能当成锁屏大封面。
+static BOOL BTIsArtworkNoiseClass(NSString *cn) {
+    return [cn hasPrefix:@"CCUI"] || [cn hasPrefix:@"BSUI"] ||
+           [cn hasPrefix:@"UIInputSet"] || [cn hasPrefix:@"UIKeyboard"] ||
+           [cn hasPrefix:@"UIRemoteKeyboard"] || [cn hasPrefix:@"BTTimeLabel"] ||
+           [cn hasPrefix:@"SBHomeScreen"] || [cn hasPrefix:@"SBIcon"] ||
+           [cn hasPrefix:@"SBFolder"] || [cn hasPrefix:@"SBAppStatusBar"] ||
+           [cn containsString:@"Wallpaper"];
+}
+
+// 沿 superview 链判断是否处于媒体容器内（tick 每帧复核单个缓存封面时用；递归扫描用 inMedia 标志）。
+static BOOL BTViewHasMediaAncestor(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 24) {
+        if (BTIsMediaContainerClass(NSStringFromClass(p.class) ?: @"")) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
+// 沿 superview 链判断是否处于“锁屏卡片”内（通知卡与音乐卡共用 PLPlatterView / NCNotificationListCell）。
+// 比 BTViewHasMediaAncestor 更宽：连通知列表 cell / LongLook / ShortLook 也算，用于紧凑态锁定封面时的容器门控。
+static BOOL BTViewHasCardAncestor(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 28) {
+        NSString *cn = NSStringFromClass(p.class) ?: @"";
+        if ([cn containsString:@"Platter"] || [cn containsString:@"NotificationListCell"] ||
+            [cn containsString:@"LongLook"] || [cn containsString:@"ShortLook"] ||
+            [cn containsString:@"MediaControls"] || [cn containsString:@"NowPlaying"] ||
+            [cn containsString:@"PlayingView"] || [cn containsString:@"MediaPlayer"] ||
+            [cn containsString:@"MediaItem"] || [cn containsString:@"MRU"]) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
+// 沿 superview 链判断是否处于壁纸/模糊/快照/背景等噪声层（锁屏内几何兜底排除用，防壁纸快照误判）。
+static BOOL BTViewHasNoiseAncestor(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 24) {
+        NSString *cn = NSStringFromClass(p.class) ?: @"";
+        if ([cn containsString:@"Wallpaper"] || [cn containsString:@"Background"] ||
+            [cn containsString:@"Backdrop"] || [cn containsString:@"Blur"] ||
+            [cn containsString:@"EffectView"] || [cn containsString:@"Snapshot"] ||
+            [cn containsString:@"Portal"] || [cn containsString:@"Poster"] ||
+            [cn containsString:@"Replica"]) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
+// 非锁屏 window 黑名单：封面命中扫描只在锁屏 window 内进行；壁纸窗口是 v28 事故根源，永久排除。
+static BOOL BTIsNoiseWindowClass(NSString *cn) {
+    if (!cn || cn.length == 0) return YES;
+    return [cn containsString:@"Wallpaper"] || [cn containsString:@"HomeScreen"] ||
+           [cn containsString:@"ControlCenter"] || [cn containsString:@"StatusBar"] ||
+           [cn containsString:@"Keyboard"] || [cn containsString:@"InputSet"] ||
+           [cn containsString:@"Switcher"] || [cn containsString:@"AlertItem"] ||
+           [cn containsString:@"Recording"] || [cn containsString:@"Screenshot"] ||
+           [cn containsString:@"Medusa"] || [cn containsString:@"TextEffects"] ||
+           [cn containsString:@"ReusePool"] || [cn containsString:@"Snapper"];
+}
+
+// 大封面几何判据（用视图自身 bounds，不受 transform/坐标转换影响）。
+// 全屏专辑封面在 320 坐标系约 240x243（近方形），放宽比例到 0.5~2.2 以兼容不同机型/裁剪。
+static BOOL BTArtworkLooksBig(CGFloat w, CGFloat h, CGFloat screenW, CGFloat screenH) {
+    if (w <= 0.0 || h <= 0.0 || screenW <= 0.0 || screenH <= 0.0) return NO;
+    if (w >= screenW * 0.50 && h >= screenH * 0.22) return YES;
+    if (w >= 150.0 && h >= 120.0 && w >= screenW * 0.45) return YES;
+    return NO;
+}
+
+// 视图在 window 坐标系中的“实际显示尺寸”：兼容“直接改 bounds”和“transform 缩放”两种放大实现。
+// 系统点封面放大时可能只对封面做 transform scale（bounds 仍停在 60），只看 bounds 会漏检；
+// convertRect:toView: 会累积整棵层级的 transform，取它与 bounds 的较大者即视觉尺寸。
+static void BTVisualSizeInWindow(UIView *v, UIWindow *win, CGFloat *outW, CGFloat *outH) {
+    CGFloat bw = v.bounds.size.width, bh = v.bounds.size.height;
+    CGFloat vw = bw, vh = bh;
+    if (win && v.window) {
+        CGRect r = [v convertRect:v.bounds toView:win];
+        if (r.size.width > 0.0 && r.size.height > 0.0) {
+            vw = r.size.width;
+            vh = r.size.height;
+        }
+    }
+    if (outW) *outW = MAX(bw, vw);
+    if (outH) *outH = MAX(bh, vh);
+}
+
+// v37：在锁屏 window 内扫描“音乐大封面/长看”对应的大内容宿主视图。
+// iOS17 封面本身是 _UIScenePresentationView 远程图层（SpringBoard 看不到封面 UIImageView/MRUArtworkView），
+// 但承载它的宿主（CSActivityItemViewController.view / 展开 PLPlatterView / NCNotificationLongLookView）在视图树内，
+// 展开时进入“大封面区”。严格门控防 v28 壁纸误判：
+//   ① 自身或祖先类名含音乐/媒体/远程/长看/通知关键词；② w≥180 h≥140、顶部 y∈[110,470]、不铺满整屏；
+//   ③ 排除时间/日期容器与壁纸/背景/模糊/快照/Portal 噪声层；④ 可见且在 window 上。
+// 命中时缓存到 gMusicBigContentView（弱引用），返回 YES。
+static BOOL BTScanMusicBigContent(UIWindow *win, NSTimeInterval now) {
+    if (!win || win.hidden || win.alpha <= 0.05 || !win.rootViewController.view) return NO;
+    CGFloat screenW = win.bounds.size.width > 0 ? win.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    CGFloat screenH = win.bounds.size.height > 0 ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+    UIView *best = nil;
+    CGFloat bestArea = 0.0, bestW = 0.0, bestH = 0.0;
+
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win.rootViewController.view];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v) continue;
+        @autoreleasepool {
+            if (!v.hidden && v.alpha > 0.05 && v.window) {
+                NSString *cn = NSStringFromClass(v.class) ?: @"";
+                BOOL musicRelated = NO;
+                UIView *p = v;
+                int depth = 0;
+                while (p && depth < 20) {
+                    NSString *pcn = NSStringFromClass(p.class) ?: @"";
+                    if ([pcn containsString:@"Platter"] || [pcn containsString:@"LongLook"] ||
+                        [pcn containsString:@"ExpandedPlatter"] || [pcn containsString:@"Artwork"] ||
+                        [pcn containsString:@"MRU"] || [pcn containsString:@"MediaControls"] ||
+                        [pcn containsString:@"NowPlaying"] || [pcn containsString:@"ActivityItem"] ||
+                        [pcn containsString:@"RemoteContent"] || [pcn containsString:@"ScenePresentation"] ||
+                        [pcn containsString:@"_UIRemoteView"] || [pcn containsString:@"ShortLook"] ||
+                        [pcn containsString:@"Notification"]) {
+                        musicRelated = YES;
+                        break;
+                    }
+                    p = p.superview;
+                    depth++;
+                }
+                BOOL isTime = [cn containsString:@"ProminentTime"] || [cn containsString:@"ProminentDisplay"] ||
+                              [cn containsString:@"LockScreenDate"] || [cn containsString:@"DateView"];
+                BOOL isNoise = BTViewHasNoiseAncestor(v) ||
+                               [cn containsString:@"Wallpaper"] || [cn containsString:@"Backdrop"] ||
+                               [cn containsString:@"Background"] || [cn containsString:@"Portal"] ||
+                               [cn containsString:@"Replica"] || [cn containsString:@"Snapshot"];
+                if (musicRelated && !isTime && !isNoise) {
+                    CGRect r = [v convertRect:v.bounds toView:win];
+                    CGFloat w = r.size.width, h = r.size.height;
+                    CGFloat top = CGRectGetMinY(r);
+                    BOOL sizeOK = (w >= 180.0 && h >= 140.0);
+                    BOOL posOK = (top >= 110.0 && top <= 470.0 && CGRectGetMaxY(r) <= screenH - 30.0);
+                    BOOL notFull = !(w >= screenW * 0.98 && h >= screenH * 0.98);
+                    if (sizeOK && posOK && notFull) {
+                        CGFloat area = w * h;
+                        if (area > bestArea) {
+                            bestArea = area; best = v; bestW = w; bestH = h;
+                        }
+                    }
+                }
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    if (best) {
+        gMusicBigContentView = best;
+        gMusicBigContentW = bestW;
+        gMusicBigContentH = bestH;
+        gMusicBigContentAt = now;
+        return YES;
+    }
+    return NO;
+}
+
+// v37：音乐结构精简 dump（仅 gMusicItemPresent 时由 poll 限频调用）。
+// 输出所有音乐/媒体相关类名视图 + 所有 ≥120x120 非背景视图的 window 坐标，
+// 一次真机日志即可看清“大封面态”的真实宿主类名与几何，弥补远程场景看不到封面的盲区。
+static NSString *BTDumpMusicStructure(UIWindow *win) {
+    NSMutableArray<NSString *> *media = [NSMutableArray array];
+    NSMutableArray<NSString *> *big = [NSMutableArray array];
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win.rootViewController.view];
+    NSUInteger n = 0;
+    while (stack.count && n < 500) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v) continue;
+        n++;
+        @autoreleasepool {
+            NSString *cn = NSStringFromClass(v.class) ?: @"";
+            CGRect r = v.window ? [v convertRect:v.bounds toView:win] : v.frame;
+            NSString *vis = [NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+                cn, r.size.width, r.size.height, r.origin.x, r.origin.y,
+                v.hidden ? @" HID" : @"", (v.alpha < 0.05) ? @" INV" : @""];
+            BOOL mediaCls = [cn containsString:@"Platter"] || [cn containsString:@"LongLook"] ||
+                [cn containsString:@"Expanded"] || [cn containsString:@"Artwork"] ||
+                [cn containsString:@"MRU"] || [cn containsString:@"Media"] ||
+                [cn containsString:@"NowPlaying"] || [cn containsString:@"Activity"] ||
+                [cn containsString:@"Remote"] || [cn containsString:@"Scene"] ||
+                [cn containsString:@"Modal"] || [cn containsString:@"ShortLook"] ||
+                [cn containsString:@"Notification"] || [cn containsString:@"CoverSheet"];
+            if (mediaCls && media.count < 60) [media addObject:vis];
+            BOOL isNoise = BTViewHasNoiseAncestor(v) || [cn containsString:@"Wallpaper"] ||
+                           [cn containsString:@"Backdrop"] || [cn containsString:@"Background"];
+            if (!isNoise && r.size.width >= 120.0 && r.size.height >= 120.0 && big.count < 30)
+                [big addObject:vis];
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    return [NSString stringWithFormat:@"MEDIA[%@] BIG[%@]",
+            [media componentsJoinedByString:@" | "], [big componentsJoinedByString:@" | "]];
+}
+
+// v39：综合“进程内真实状态信号”判断音乐大封面/长看展开。
+// 设计原则（根治 v37/v38 几何误判）：
+//  · 不再用卡片 top/bottom/高度/bigView 几何——真机截图证明大小封面时控制条几何完全相同；
+//  · 只采用系统在“封面展开/收起”时主动维护的布尔/枚举状态，且全部要求音乐身份门控；
+//  · 信号分两类：
+//      展开信号（命中即进入大封面态）：MRU showArtworkView=YES / expandedContent=YES /
+//        MRU layout 处于展开枚举（真机校准前先把“非紧凑”的已知值纳入，见下）/
+//        上层 longLook=YES / inlineRemoteVisible=YES / modalRemoteContent=YES / supp=YES；
+//      收起信号（明确回到小封面）：上述布尔全部为 NO 且持续 0.6s，或 MRU layout 回到紧凑值。
+//  · 用 gMusicCoverExpanded 做状态维持，跨过动画/轮询空窗，避免中途抖动。
+//
+// 关于 MRU layout 枚举：头文件未导出数值。iOS17 MediaControls 内部常见布局为
+//  0=compact(小封面紧凑)、1=expanded(展开大封面)、2=fullscreen(全屏)，但不同版本可能不同。
+//  因此 v39 不硬编码单一枚举，而是：①记录原始值到日志；②把“明确的展开布尔”(showArtworkView/
+//  expandedContent/longLook/inline)作为主判定；③layout 仅在其值相对“紧凑基线”变化且伴随点按/
+//  展开布尔时辅助。真机一次日志即可锁定枚举，下版精确收口。
+static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
+    if (!gMusicItemPresent) {
+        // 音乐 item 已移除：复位展开态
+        gMusicCoverExpanded = NO;
+        return NO;
+    }
+    NSMutableArray<NSString *> *expand = [NSMutableArray array];
+    NSMutableArray<NSString *> *collapse = [NSMutableArray array];
+
+    // —— 展开信号（新鲜度窗口 2.0s，覆盖动画与轮询间隔）——
+    if (gMRUShowArtwork && now - gMRUShowArtworkAt < 2.0) [expand addObject:@"mruArtwork"];
+    if (gMRUExpandedContent && now - gMRUExpandedContentAt < 2.0) [expand addObject:@"mruExpanded"];
+    if (gMusicLongLookShowing && now - gMusicLongLookAt < 2.0) [expand addObject:@"longLook"];
+    if (gMainPageLongLook && now - gMainPageLongLookAt < 2.0) [expand addObject:@"mainLongLook"];
+    if (gInlineRemoteVisible && now - gInlineRemoteAt < 2.0) [expand addObject:@"inlineRemote"];
+    if (gModalRemoteContent && now - gModalRemoteAt < 2.0) [expand addObject:@"modalRemote"];
+    if (gMusicSupplementaryShowing && now - gMusicSupplementaryAt < 2.0) [expand addObject:@"supp"];
+    // 注意：MRU layout(long long) 枚举值在 iOS17 头文件未导出、真机尚未校准，且紧凑基线可能在
+    // 大封面态首次记录而错位，故 v39 不把 layout 数值作为触发信号（仅在 MUSIC-EXPAND 日志里诊断），
+    // 避免未知枚举误判重演 v38“一开音乐就恒 100”。主判定由已用真机点按因果验证的几何状态机负责。
+
+    // —— 收起信号（明确为 NO 且持续）——
+    BOOL mruArtworkOff = (!gMRUShowArtwork || now - gMRUShowArtworkAt > 2.0);
+    BOOL mruExpandedOff = (!gMRUExpandedContent || now - gMRUExpandedContentAt > 2.0);
+    BOOL longLookOff = (!gMusicLongLookShowing || now - gMusicLongLookAt > 2.0) &&
+                       (!gMainPageLongLook || now - gMainPageLongLookAt > 2.0);
+    BOOL inlineOff = (!gInlineRemoteVisible || now - gInlineRemoteAt > 2.0) &&
+                     (!gModalRemoteContent || now - gModalRemoteAt > 2.0);
+    BOOL suppOff = (!gMusicSupplementaryShowing || now - gMusicSupplementaryAt > 2.0);
+    BOOL allCollapsed = mruArtworkOff && mruExpandedOff && longLookOff && inlineOff && suppOff;
+
+    if (expand.count > 0) {
+        gMusicCoverExpanded = YES;
+        gMusicCoverExpandedAt = now;
+        gMusicCoverCollapsedAt = 0;
+    } else if (gMusicCoverExpanded) {
+        // 已处于展开态：若所有展开信号都消失并持续 0.6s，才判定收起（跨过动画空窗）
+        if (allCollapsed) {
+            if (gMusicCoverCollapsedAt == 0) gMusicCoverCollapsedAt = now;
+            if (now - gMusicCoverCollapsedAt >= 0.6) {
+                gMusicCoverExpanded = NO;
+                gMusicCoverCollapsedAt = 0;
+            }
+        } else {
+            gMusicCoverCollapsedAt = 0;
+        }
+    }
+
+    if (outSrc) {
+        if (gMusicCoverExpanded && expand.count) *outSrc = [expand componentsJoinedByString:@"+"];
+        else if (gMusicCoverExpanded) *outSrc = @"held";
+        else *outSrc = @"";
+    }
+    return gMusicCoverExpanded;
+}
+
+// v39：基于音乐主卡宿主实时 frame 的二态判定（真机点按因果铁证，见全局变量注释）。
+// 输入：主卡 window 坐标 top/height/width、屏高、是否音乐身份、当前时间。
+// 输出：YES=大封面展开（应缩到最短轴）；NO=小封面紧凑/非音乐（应恢复拉长/走碰撞）。
+// 设计要点（真机 BigTime.log 03:26:57-03:27:10 点按因果 + 全量 frame 统计）：
+//  · 只在“宽度≥0.78屏宽、高度 110~185”的主卡上投票，排除 304x64 通知堆叠小卡与全屏容器；
+//  · 大封面锚点 300x137@y450：h≤150 且 top≥0.60屏高（416）；
+//  · 小封面锚点 300x167@y420：h≥154 且 top≤0.64屏高（443）；
+//  · 动画中间态 144@448 / 160@416 会自然落入对应方向（向大/小封面过渡），跟随动画；
+//  · 上滑态 y326/360/376 不满足任一锚点 → 不投票，保持上一稳定态（由碰撞分支处理上滑挤压）；
+//  · 连续 3 帧（约 50ms）同向才翻转，仅防单帧抖动，不引入明显滞后；
+//  · 音乐身份丢失（卡片消失/切走）时复位。
+static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat screenH, CGFloat screenW,
+                                BOOL musicPresent, NSTimeInterval now, NSString **outSrc) {
+    (void)now;
+    BOOL isMainCard = (w >= screenW * 0.78 && h >= 110.0 && h <= 185.0 && screenH > 0.0);
+    if (!musicPresent || !isMainCard) {
+        if (!musicPresent) {
+            gMusicGeomExpanded = NO;
+            gMusicGeomCandidate = NO;
+            gMusicGeomCandidateFrames = 0;
+        }
+        if (outSrc) *outSrc = @"";
+        return gMusicGeomExpanded;
+    }
+
+    BOOL voteExpand = (h <= 150.0 && top >= screenH * 0.60);
+    BOOL voteCompact = (h >= 154.0 && top <= screenH * 0.64);
+
+    if (voteExpand || voteCompact) {
+        BOOL candidate = voteExpand;
+        if (candidate == gMusicGeomExpanded) {
+            gMusicGeomCandidateFrames = 0;
+        } else {
+            if (gMusicGeomCandidate != candidate) {
+                gMusicGeomCandidate = candidate;
+                gMusicGeomCandidateFrames = 1;
+            } else {
+                gMusicGeomCandidateFrames++;
+            }
+            if (gMusicGeomCandidateFrames >= 3) {
+                gMusicGeomExpanded = candidate;
+                gMusicGeomCandidateFrames = 0;
+                writeLog([NSString stringWithFormat:
+                    @"[MUSIC-GEOM] 翻转 → %@ (top=%.0f h=%.0f w=%.0f screenH=%.0f)",
+                    candidate ? @"大封面展开→缩100" : @"小封面紧凑→恢复拉长",
+                    top, h, w, screenH]);
+            }
+        }
+    }
+
+    gMusicGeomLastTop = top;
+    gMusicGeomLastH = h;
+    if (outSrc) {
+        if (gMusicGeomExpanded) *outSrc = voteExpand ? @"geomBig" : @"geomBigHold";
+        else *outSrc = voteCompact ? @"geomSmall" : @"";
+    }
+    return gMusicGeomExpanded;
+}
+
+// 递归扫描“放大的音乐封面”（只在锁屏 window 内调用，绝不遍历壁纸等其它 window）。
+// 不依赖单一私有类名（iOS17 各版本类名可能变化），用多信号：
+//   ① 类名含 Artwork/AlbumArt/ArtView/CoverView（强信号，近方形且不铺满）；
+//   ② 位于音乐容器内的 UIImageView 子类（封面通常是图片视图，近方形且不铺满）；
+//   ③ 仅锁屏 window 内的严格几何兜底：普通 UIImageView、近方形、150~0.96屏宽 / 120~0.65屏高、
+//      不铺满、且祖先链不含壁纸/模糊/快照/背景类（防 v28 壁纸全屏快照误判）。
+// 紧凑态小封面约 56~92pt，远低于阈值，不会误判；大封面约 240pt、全屏封面更宽，均命中。
+// outBigView/outBigClass/outW/outH 输出最大的命中封面；
+// outCandidates 记录所有封面候选；outBigShapes 记录所有“大尺寸视图”的真实类名（兜底校准）。
+static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
+                                UIView **outBigView, NSString **outBigClass,
+                                CGFloat *outW, CGFloat *outH,
+                                NSMutableArray *outCandidates, NSMutableArray *outBigShapes) {
+    if (!view) return NO;
+    NSString *cn = NSStringFromClass(view.class) ?: @"";
+    BOOL selfMedia = inMedia || BTIsMediaContainerClass(cn);
+
+    BOOL nameArt = [cn containsString:@"Artwork"] || [cn containsString:@"AlbumArt"] ||
+                   [cn containsString:@"ArtView"] || [cn containsString:@"CoverView"] ||
+                   [cn containsString:@"ArtworkView"];
+    BOOL isImageView = [view isKindOfClass:[UIImageView class]];
+    BOOL noise = BTIsArtworkNoiseClass(cn);
+    BOOL candidate = !noise && (nameArt || (selfMedia && isImageView));
+
+    BOOL big = NO;
+    if (!view.hidden && view.alpha > 0.05 && view.window) {
+        // 判定尺寸用“视觉尺寸”（bounds 与 transform/层级变换后的 window 坐标矩形取大），
+        // 兼容系统用 transform scale 放大封面（bounds 不变）的情况；r 仍用于记录坐标。
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        CGRect r = [view convertRect:view.bounds toView:win];
+        if (r.size.width > 0.0 && r.size.height > 0.0) {
+            w = MAX(w, r.size.width);
+            h = MAX(h, r.size.height);
+        }
+        CGFloat screenW = win.bounds.size.width > 0 ? win.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+        CGFloat screenH = win.bounds.size.height > 0 ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+        BOOL looksBig = BTArtworkLooksBig(w, h, screenW, screenH);
+
+        // 诊断：所有大尺寸可见视图（不要求是封面候选），用于在漏检时定位真实类名
+        if (outBigShapes && looksBig && outBigShapes.count < 18) {
+            CGFloat ratio = w / MAX(h, 1.0);
+            if (ratio >= 0.45 && ratio <= 2.4) {
+                [outBigShapes addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@",
+                    cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r),
+                    (nameArt ? @"/ART" : (isImageView ? @"/IMG" : @""))]];
+            }
+        }
+        if (candidate && w > 20.0 && h > 20.0 && outCandidates) {
+            [outCandidates addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@",
+                cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r), nameArt ? @"/name" : @"/img"]];
+        }
+        // 命中层（高置信，杜绝壁纸误判）：
+        //  ① 强封面类名（MRUArtworkView 等）且近方形；
+        //  ② 媒体容器内的 UIImageView 且近方形、不铺满整个 window。
+        //  绝不能用“脱离容器的超大 UIImageView”兜底：壁纸窗口 _SBWallpaperSecureWindow 里的
+        //  壁纸就是 320x693 全屏 UIImageView，v28 曾因此把时间永久压到 100（拉长失效事故）。
+        BOOL hit = NO;
+        if (looksBig && !noise) {
+            CGFloat ratio = w / MAX(h, 1.0);
+            BOOL squareish = (ratio >= 0.50 && ratio <= 2.0);
+            BOOL fillsWindow = (w >= screenW * 0.98 && h >= screenH * 0.98);
+            BOOL isLockWin = (win == gContainer.window);
+            if (nameArt && squareish && !fillsWindow) {
+                // 强封面类名（MRUArtworkView/AlbumArt/CoverView），近方形且不铺满
+                hit = YES;
+            } else if (selfMedia && isImageView && squareish && !fillsWindow) {
+                // 媒体容器内的图片视图（封面通常是 UIImageView）
+                hit = YES;
+            } else if (isLockWin && isImageView && squareish && !fillsWindow &&
+                       w >= 150.0 && h >= 120.0 &&
+                       w <= screenW * 0.96 && h <= screenH * 0.65 &&
+                       !BTViewHasNoiseAncestor(view)) {
+                // 锁屏内几何兜底：全屏展开时封面可能被移到媒体容器外、类名是普通 UIImageView。
+                // 严格尺寸（排除 320x693 全屏竖图/壁纸）+ 排除壁纸/模糊/快照祖先，杜绝 v28 壁纸误判。
+                hit = YES;
+            }
+        }
+        if (hit) {
+            big = YES;
+            if (outBigView && (!*outBigView || w > *outW)) {
+                *outBigView = view;
+                if (outBigClass) *outBigClass = cn;
+                if (outW) *outW = w;
+                if (outH) *outH = h;
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BTShrinkScanArtwork(sub, win, selfMedia, outBigView, outBigClass, outW, outH,
+                                outCandidates, outBigShapes)) big = YES;
+    }
+    return big;
+}
+
+// 音乐卡片容器类（比 BTIsMediaContainerClass 更严格：不含 Artwork 自身，用于定位“卡片”而非封面）。
+static BOOL BTIsMusicCardClass(NSString *cn) {
+    return [cn containsString:@"Platter"] || [cn containsString:@"MediaControls"] ||
+           [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+           [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"] ||
+           [cn containsString:@"MRU"] || [cn containsString:@"Music"];
+}
+
+// 严格“音乐播放上下文”：祖先链含音乐播放器专属类（MRU=MediaRemoteUI / MediaControls / NowPlaying 等）。
+// 注意不能只认 Platter——iOS17 通知卡也用 PLPlatterView，否则通知里的应用图标会被误当成封面。
+static BOOL BTViewHasMusicContext(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 28) {
+        NSString *cn = NSStringFromClass(p.class) ?: @"";
+        if ([cn containsString:@"MRU"] || [cn containsString:@"MediaControls"] ||
+            [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+            [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"]) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
+// 找封面最近的音乐卡片容器（诊断用）。
+static UIView *BTFindMusicCardAncestor(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 28) {
+        if (BTIsMusicCardClass(NSStringFromClass(p.class) ?: @"")) return p;
+        p = p.superview;
+        depth++;
+    }
+    return nil;
+}
+
+// 递归：在锁屏 window 内定位音乐卡片并锁定其封面（紧凑小封面也锁定，供 tick 持续跟踪放大）。
+// 与 BTShrinkScanArtwork 的区别：后者只在封面“已变大”时命中；本函数在紧凑态就锁定卡片内封面，
+// 这样点封面放大（同一 view 改 frame，或被系统移到全屏容器）时，tick 都能凭弱引用/基准尺寸识别。
+// 识别双保险：① 强封面类名（MRUArtworkView/AlbumArt/CoverView，通知图标不会叫这些）；
+//             ② 媒体容器内近方形 UIImageView 且祖先有严格音乐上下文（排除通知应用图标）。
+static BOOL BTShrinkLockArtworkRec(UIView *view,
+                                   UIView **outArt, NSString **outClass,
+                                   CGFloat *outW, CGFloat *outH, UIView **outCard) {
+    if (!view) return NO;
+    NSString *cn = NSStringFromClass(view.class) ?: @"";
+    BOOL found = NO;
+    if (!BTIsArtworkNoiseClass(cn) && view.window && !view.hidden && view.alpha > 0.05) {
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w >= 28.0 && h >= 28.0 && w <= 360.0 && h <= 360.0) {
+            BOOL nameArt = [cn containsString:@"Artwork"] || [cn containsString:@"AlbumArt"] ||
+                           [cn containsString:@"CoverView"] || [cn containsString:@"ArtView"];
+            BOOL isImg = [view isKindOfClass:[UIImageView class]];
+            CGFloat ratio = w / MAX(h, 1.0);
+            BOOL squareish = (ratio >= 0.58 && ratio <= 1.75);
+            BOOL musicCtx = BTViewHasMusicContext(view);
+            // v35：iOS17 真机音乐卡包在 NCNotificationListCell -> PLPlatterView 内，祖先链未必有
+            // MRU/MediaControls 强类名（v34 日志 lock=- 即因此锁不到）。新增“卡片容器内封面尺寸图片”路径：
+            // 必须在 Platter/通知 cell 等卡片容器内、尺寸落在紧凑封面区间(54~180)、且无壁纸/模糊/快照噪声祖先。
+            // 注意：这里只负责“紧凑态锁定跟踪”，真正触发缩到 100 仍由 tick 的放大几何(absBig/relBig+shapeOK)
+            // 严格门控，通知小图标(通常<54pt)不会被锁，即使误锁也不会在未放大时压时间，杜绝 v28 式永久误压。
+            BOOL cardCtx = BTViewHasCardAncestor(view);
+            BOOL noNoiseAnc = !BTViewHasNoiseAncestor(view);
+            BOOL coverSize = (w >= 54.0 && w <= 180.0 && h >= 54.0 && h <= 180.0);
+            BOOL isCover = (nameArt && squareish) ||
+                           (isImg && squareish && w >= 44.0 && musicCtx) ||
+                           (isImg && squareish && coverSize && cardCtx && noNoiseAnc);
+            if (isCover) {
+                CGFloat area = w * h;
+                BOOL curName = *outClass && ([*outClass containsString:@"Artwork"] ||
+                                             [*outClass containsString:@"AlbumArt"] ||
+                                             [*outClass containsString:@"CoverView"]);
+                BOOL replace = NO;
+                if (!*outArt) replace = YES;
+                else if (nameArt && !curName) replace = YES;
+                else if (nameArt == curName && area > (*outW * *outH)) replace = YES;
+                if (replace) {
+                    *outArt = view;
+                    if (outClass) *outClass = cn;
+                    if (outW) *outW = w;
+                    if (outH) *outH = h;
+                    if (outCard) *outCard = BTFindMusicCardAncestor(view);
+                    found = YES;
+                }
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BTShrinkLockArtworkRec(sub, outArt, outClass, outW, outH, outCard)) found = YES;
+    }
+    return found;
+}
+
+static BOOL BTShrinkLockArtworkInCard(UIView *root,
+                                      UIView **outArt, NSString **outClass,
+                                      CGFloat *outW, CGFloat *outH, UIView **outCard) {
+    if (outArt) *outArt = nil;
+    if (outClass) *outClass = nil;
+    if (outW) *outW = 0;
+    if (outH) *outH = 0;
+    if (outCard) *outCard = nil;
+    return BTShrinkLockArtworkRec(root, outArt, outClass, outW, outH, outCard);
+}
+
+// dump 整个 window 视图树（限节点数/长度），放大瞬间写入日志，供漏检时一次定位真实类名与层级。
+// 用迭代栈而非递归 block：避免 block 自捕获在 -Werror 下报 “variable is null when captured”。
+static NSString *BTDumpViewTree(UIView *root, NSUInteger maxNodes, NSUInteger maxLen) {
+    NSMutableString *s = [NSMutableString string];
+    if (!root) return s;
+    if (maxLen == 0) maxLen = 2400;
+    NSMutableArray<NSArray *> *stack = [NSMutableArray arrayWithObject:@[root, @(0)]];
+    NSUInteger n = 0;
+    while (stack.count > 0 && n < maxNodes && s.length <= maxLen) {
+        NSArray *top = stack.lastObject;
+        [stack removeLastObject];
+        UIView *v = top[0];
+        NSUInteger depth = [top[1] unsignedIntegerValue];
+        n++;
+        CGRect wr = v.window ? [v convertRect:v.bounds toView:v.window] : v.frame;
+        NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+        [s appendFormat:@"\n%@%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+            pad, NSStringFromClass(v.class), wr.size.width, wr.size.height,
+            wr.origin.x, wr.origin.y,
+            v.hidden ? @" HID" : @"", (v.alpha < 0.05) ? @" INVIS" : @""];
+        // 子视图逆序入栈，保证按原顺序深度优先输出
+        NSArray<UIView *> *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
+            [stack addObject:@[subs[i], @(depth + 1)]];
+        }
+    }
+    return s;
+}
+
+// 递归收集锁屏 window 内所有“媒体/封面相关”视图摘要（类名+量化尺寸/位置+可见性）。
+// 用于独立诊断文件：即使封面没被命中，也能看到真实音乐卡/封面类名、尺寸与所在层级。
+// 尺寸/位置量化到 16pt，使静止态签名稳定、放大动画中只在跨网格时变化。
+static NSString *BTDumpMediaViews(UIView *root) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableArray<NSArray *> *stack = [NSMutableArray arrayWithObject:@[root, @(0)]];
+    NSUInteger n = 0;
+    while (stack.count > 0 && n < 400 && out.count < 80) {
+        NSArray *top = stack.lastObject;
+        [stack removeLastObject];
+        UIView *v = top[0];
+        n++;
+        NSString *cn = NSStringFromClass(v.class) ?: @"";
+        BOOL media = [cn containsString:@"MRU"] || [cn containsString:@"Artwork"] ||
+                      [cn containsString:@"AlbumArt"] || [cn containsString:@"NowPlaying"] ||
+                      [cn containsString:@"MediaControls"] || [cn containsString:@"Platter"] ||
+                      [cn containsString:@"MediaPlayer"] || [cn containsString:@"PlayingView"] ||
+                      [cn containsString:@"CoverView"] || [cn containsString:@"Music"];
+        if (media) {
+            CGRect r = v.window ? [v convertRect:v.bounds toView:v.window] : v.frame;
+            CGFloat qw = round(v.bounds.size.width / 16.0) * 16.0;
+            CGFloat qh = round(v.bounds.size.height / 16.0) * 16.0;
+            CGFloat qx = round(r.origin.x / 16.0) * 16.0;
+            CGFloat qy = round(r.origin.y / 16.0) * 16.0;
+            [out addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+                cn, qw, qh, qx, qy,
+                v.hidden ? @" HID" : @"", (v.alpha < 0.05) ? @" INVIS" : @""]];
+        }
+        NSArray<UIView *> *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
+            [stack addObject:@[subs[i], @(0)]];
+        }
+    }
+    return [out componentsJoinedByString:@" | "];
+}
+
+// 锁屏顶层结构粗签名（前 3 层：类名 + 子视图数 + 量化到 32pt 的尺寸，不含 origin）。
+// 作用：即使音乐卡/封面类名不在 BTDumpMediaViews 关键词表里，只要它作为新视图出现或尺寸变化，
+// 签名就会变，从而触发一次完整视图树 dump，保证真机一定能留下真实结构。
+static NSString *BTLockStructureSig(UIView *root) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSMutableArray<NSArray *> *stack = [NSMutableArray arrayWithObject:@[root, @(0)]];
+    NSUInteger n = 0;
+    while (stack.count > 0 && n < 140) {
+        NSArray *top = stack.lastObject;
+        [stack removeLastObject];
+        UIView *v = top[0];
+        NSInteger depth = [top[1] integerValue];
+        n++;
+        if (depth <= 3) {
+            CGFloat qw = round(v.bounds.size.width / 32.0) * 32.0;
+            CGFloat qh = round(v.bounds.size.height / 32.0) * 32.0;
+            [parts addObject:[NSString stringWithFormat:@"%@(d%ld,n%lu,%.0fx%.0f)",
+                NSStringFromClass(v.class) ?: @"?", (long)depth,
+                (unsigned long)v.subviews.count, qw, qh]];
+        }
+        if (depth < 3) {
+            for (UIView *sub in v.subviews) [stack addObject:@[sub, @(depth + 1)]];
+        }
+    }
+    return [parts componentsJoinedByString:@","];
+}
+
+// v35 诊断：安全 KVC 探测音乐卡片身份/模型关联 key。
+// Designer 逆向证实 groupingIdentifier==com.apple.MediaRemoteUI 是 iOS17 真机有效的音乐卡强身份信号，
+// 但它挂在 CSListItemManager 的 item 模型上；本函数沿“视图自身 + 祖先链”尝试读取常见身份/模型 key，
+// 仅用于诊断（respondsToSelector 预检 + @try 全包裹，绝不崩溃），一次真机日志即可确认该信号在视图层挂在哪。
+static NSString *BTProbeIdentity(UIView *v) {
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    NSArray<NSString *> *keys = @[
+        @"groupingIdentifier", @"_groupingIdentifier", @"groupingID",
+        @"identifier", @"_identifier", @"notification", @"request",
+        @"_notificationRequest", @"item", @"_item", @"mediaItem", @"nowPlayingInfo"
+    ];
+    UIView *cur = v;
+    int depth = 0;
+    while (cur && depth < 14 && hits.count < 8) {
+        for (NSString *key in keys) {
+            @try {
+                SEL sel = NSSelectorFromString(key);
+                if (![cur respondsToSelector:sel]) continue;
+                id val = [cur valueForKey:key];
+                if (!val) continue;
+                NSString *desc = @"";
+                if ([val isKindOfClass:[NSString class]]) {
+                    desc = val;
+                } else {
+                    // 模型对象：再尝试读一层 groupingIdentifier/identifier，便于看到真实分组 ID
+                    NSString *sub = nil;
+                    for (NSString *sk in @[@"groupingIdentifier", @"_groupingIdentifier",
+                                           @"identifier", @"_identifier", @"sectionIdentifier"]) {
+                        @try {
+                            SEL ssel = NSSelectorFromString(sk);
+                            if ([val respondsToSelector:ssel]) {
+                                id sv = [val valueForKey:sk];
+                                if ([sv isKindOfClass:[NSString class]] && [(NSString *)sv length]) {
+                                    sub = sv;
+                                    break;
+                                }
+                            }
+                        } @catch (__unused NSException *e) {}
+                    }
+                    desc = [NSString stringWithFormat:@"%@%@",
+                            NSStringFromClass([val class]) ?: @"?",
+                            sub ? [NSString stringWithFormat:@":%@", sub] : @""];
+                }
+                if (desc.length) {
+                    if (desc.length > 90) desc = [[desc substringToIndex:90] stringByAppendingString:@"…"];
+                    [hits addObject:[NSString stringWithFormat:@"d%d.%@=%@", depth, key, desc]];
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        cur = cur.superview;
+        depth++;
+    }
+    return [hits componentsJoinedByString:@" | "];
+}
+
+// v35 诊断：专项 dump 锁屏内所有“卡片/媒体容器”的子树。
+// 解决 v34 痛点：MEDIA-SNAP 整窗树被 320 节点/6000 字符截断在 NCNotificationListCell 层，
+// 卡片内部的封面类名/层级完全看不到。这里对每个卡片容器单独 dump（带祖先链 + 每个 UIImageView
+// 视觉尺寸 + 身份 KVC 探测），并在末尾汇总该卡片内全部图片视图。
+static NSString *BTDumpCardSubtrees(UIWindow *win, NSUInteger maxCards) {
+    NSMutableArray<UIView *> *cards = [NSMutableArray array];
+    NSMutableSet<UIView *> *seen = [NSMutableSet set];
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+    while (stack.count > 0 && cards.count < maxCards) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        NSString *cn = NSStringFromClass(v.class) ?: @"";
+        BOOL isCard = [cn containsString:@"Platter"] || [cn containsString:@"NotificationListCell"] ||
+                      [cn containsString:@"LongLook"] || [cn containsString:@"ShortLook"] ||
+                      [cn containsString:@"MediaControls"] || [cn containsString:@"NowPlaying"] ||
+                      [cn containsString:@"PlayingView"] || [cn containsString:@"MediaPlayer"] ||
+                      [cn containsString:@"MRUArtwork"] || [cn containsString:@"ArtworkView"];
+        if (isCard && v.window && !v.hidden && v.alpha > 0.05 && ![seen containsObject:v]) {
+            [cards addObject:v];
+            [seen addObject:v];
+            continue;   // 找到卡片后不深入其内部找内层卡片（内部由 BTDumpViewTree 完整展开）
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+
+    NSMutableString *out = [NSMutableString string];
+    for (UIView *card in cards) {
+        NSString *cn = NSStringFromClass(card.class) ?: @"?";
+        CGRect r = [card convertRect:card.bounds toView:win];
+        NSMutableArray<NSString *> *anc = [NSMutableArray array];
+        UIView *p = card.superview;
+        int d = 0;
+        while (p && d < 16) {
+            [anc addObject:NSStringFromClass(p.class) ?: @"?"];
+            p = p.superview;
+            d++;
+        }
+        [out appendFormat:@"\n── CARD %@ %.0fx%.0f@(%.0f,%.0f) win=%@ anc=[%@]",
+            cn, r.size.width, r.size.height, r.origin.x, r.origin.y,
+            NSStringFromClass(win.class) ?: @"?",
+            [anc componentsJoinedByString:@" < "]];
+        NSString *idn = BTProbeIdentity(card);
+        if (idn.length) [out appendFormat:@"\n   ID: %@", idn];
+
+        NSString *tree = BTDumpViewTree(card, 220, 5200);
+        [out appendString:tree];
+
+        NSMutableArray<NSString *> *imgs = [NSMutableArray array];
+        NSMutableArray<UIView *> *st = [NSMutableArray arrayWithObject:card];
+        NSUInteger n = 0;
+        while (st.count > 0 && n < 260 && imgs.count < 16) {
+            UIView *v = st.lastObject;
+            [st removeLastObject];
+            n++;
+            if ([v isKindOfClass:[UIImageView class]] && !v.hidden && v.alpha > 0.05) {
+                UIImageView *iv = (UIImageView *)v;
+                CGRect ir = [iv convertRect:iv.bounds toView:win];
+                NSString *idn2 = BTProbeIdentity(iv);
+                [imgs addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+                    NSStringFromClass(iv.class) ?: @"?", ir.size.width, ir.size.height,
+                    ir.origin.x, ir.origin.y,
+                    idn2.length ? [NSString stringWithFormat:@" ID{%@}", idn2] : @"",
+                    iv.image ? @"" : @" noImg"]];
+            }
+            for (UIView *s in v.subviews) [st addObject:s];
+        }
+        if (imgs.count) [out appendFormat:@"\n   IMGS: %@", [imgs componentsJoinedByString:@" || "]];
+    }
+    return out;
+}
+
+// v35 诊断：收集一个 window 内所有“近方形、28~360pt、可见、非噪声类名”的 UIImageView 摘要，
+// 不要求它已被认定为封面候选——即使封面类名不含 Artwork、不在媒体容器内，也能在 ARTWORK-SCAN 里看到
+// 真实类名/尺寸/window/祖先链，用于定位“点封面放大”时封面到底是什么视图、在哪个 window。
+static NSString *BTCollectImageShapes(UIWindow *win) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+    NSUInteger n = 0;
+    while (stack.count > 0 && n < 600 && out.count < 12) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        n++;
+        NSString *cn = NSStringFromClass(v.class) ?: @"";
+        if ([v isKindOfClass:[UIImageView class]] && !BTIsArtworkNoiseClass(cn) &&
+            !v.hidden && v.alpha > 0.05 && v.window) {
+            CGFloat w = v.bounds.size.width, h = v.bounds.size.height;
+            CGRect r = [v convertRect:v.bounds toView:win];
+            if (r.size.width > 0.0 && r.size.height > 0.0) {
+                w = MAX(w, r.size.width);
+                h = MAX(h, r.size.height);
+            }
+            CGFloat ratio = w / MAX(h, 1.0);
+            if (w >= 28.0 && h >= 28.0 && w <= 360.0 && h <= 360.0 &&
+                ratio >= 0.5 && ratio <= 2.0) {
+                NSMutableArray<NSString *> *anc = [NSMutableArray array];
+                UIView *p = v.superview;
+                int d = 0;
+                while (p && d < 6) {
+                    [anc addObject:NSStringFromClass(p.class) ?: @"?"];
+                    p = p.superview;
+                    d++;
+                }
+                [out addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)[%@]<%@",
+                    cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r),
+                    NSStringFromClass(win.class) ?: @"?",
+                    [anc componentsJoinedByString:@"<"]]];
+            }
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    return [out componentsJoinedByString:@" | "];
+}
+
+static void BTShrinkStopLink(void) {
+    if (gShrinkLink) {
+        [gShrinkLink invalidate];
+        gShrinkLink = nil;
+    }
+    gShrinkAnimating = NO;
+}
+
+// 碰撞式连续映射（核心）：
+//  以“基础拉长态的时间自然底部”为碰撞基准。卡片顶部 cardTop 还在自然底部下方时不干预（保持 baseAxis）；
+//  一旦卡片顶部越过自然底部向上，就让时间底部跟随卡片顶部（保留 kBTContactGap 间隙），
+//  卡片上滑多少时间就连续收多少，下滑则连续回弹；时间顶部始终固定在 gBTBaseTopY，只改 HGHT。
+//  返回目标 HGHT 轴；outOverlap/outNaturalBottom/outLabelTop 可选输出用于诊断日志。
+static CGFloat BTShrinkComputeTargetAxis(CGFloat cardTop, UIWindow *win,
+                                          CGFloat *outOverlap, CGFloat *outNaturalBottom, CGFloat *outLabelTop) {
+    if (!gHourLabel || !win) return gBTBaseAxis;
+
+    // label 顶部在 window 坐标系（frame.y 恒定 = 用户 topY；每帧转换以兼容系统位移）
+    CGRect labelWin = [gHourLabel convertRect:gHourLabel.bounds toView:win];
+    CGFloat labelTopWin = CGRectGetMinY(labelWin);
+    // 与 BTApplyTimeLayout 完全一致的固定字形顶内边距
+    CGFloat topPad = gBTSize * 0.04;
+
+    // 基础态 / 最短态的字形 ink 高度（applyStyles 时按当前字号/轴实测并缓存，避免每帧建字体）
+    CGFloat baseInkH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
+    CGFloat minInkH  = gBTMinGlyphH  > 0.0 ? gBTMinGlyphH  : BTMeasureAxisGlyphH(gShrinkHeight);
+    if (baseInkH <= 0.0) baseInkH = gBTSize * 2.0;
+    if (minInkH <= 0.0 || minInkH > baseInkH) minInkH = baseInkH * 0.5;
+
+    // 顶部固定：字形视觉顶 = label 顶 + 固定内边距；自然底部 = 字形顶 + 基础 ink 高
+    CGFloat inkTopWin = labelTopWin + topPad;
+    CGFloat naturalBottom = inkTopWin + baseInkH;
+    CGFloat overlap = naturalBottom - cardTop;   // >0：卡片顶部已进入时间自然底部之上
+    if (outOverlap) *outOverlap = overlap;
+    if (outNaturalBottom) *outNaturalBottom = naturalBottom;
+    if (outLabelTop) *outLabelTop = labelTopWin;
+
+    // 时间底部目标 = 卡片顶部上方留 gap（顶部固定，底部跟随卡片）。
+    // 把“目标底部”换算成相对固定字形顶的目标字形高度，再在 [最短, 基础] 间反算 HGHT。
+    CGFloat desiredBottom = cardTop - kBTContactGap;
+    CGFloat desiredInkH = desiredBottom - inkTopWin;
+    if (desiredInkH > baseInkH) desiredInkH = baseInkH;  // 未接触 / 卡片在下方：保持自然拉长
+    if (desiredInkH < minInkH) desiredInkH = minInkH;    // 卡片顶到很上面：钳到最短
+
+    // 字形高度 -> HGHT 轴：在 [最短轴, 基础轴] 之间按两端实测高度线性反算（该字体高度随轴近似线性）
+    CGFloat axis = gBTBaseAxis;
+    if (baseInkH - minInkH > 0.5) {
+        CGFloat t = (desiredInkH - minInkH) / (baseInkH - minInkH);
+        t = MAX(0.0, MIN(1.0, t));
+        axis = gShrinkHeight + (gBTBaseAxis - gShrinkHeight) * t;
+    }
+    if (axis < 100.0) axis = 100.0;
+    if (axis > 500.0) axis = 500.0;
+    return axis;
+}
+
+static void BTShrinkTick(CADisplayLink *link) {
+    @try {
+        // 仅时间2驱动回缩；切到时间1/关闭时立即停帧（Poll 入口也有同样门控，双保险）
+        if (gTimeActive != 2) { BTShrinkStopLink(); return; }
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        gShrinkTickHeartbeat = now;   // v38：心跳，供 Poll 判断 display link 是否被系统暂停
+        UIWindow *win = gShrinkCardWin;
+        UIView *card = gShrinkCardView;
+
+        // 每帧直接读缓存卡片的实时 frame（拖动时系统每帧更新，无需重新遍历视图树），保证跟手
+        BOOL hasCard = NO;
+        CGFloat cardTop = 0.0;
+        CGFloat cardBottom = 0.0;   // v38：卡片在 window 坐标的底边（大封面锚定判定用）
+        CGFloat cardW = 0.0;
+        CGFloat cardH = 0.0;         // v39：卡片高度（大小封面二态的关键区分量）
+        if (card && win && !card.hidden && card.alpha > 0.05 && card.window == win) {
+            CGRect r = [card convertRect:card.bounds toView:win];
+            if (CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < win.bounds.size.height) {
+                cardTop = CGRectGetMinY(r);
+                cardBottom = CGRectGetMaxY(r);
+                cardW = r.size.width;
+                cardH = r.size.height;
+                hasCard = YES;
+            }
+        }
+        // v38：屏幕高（window 坐标），用于把“底部锚定”阈值做成比例，适配不同机型
+        CGFloat screenH = win.bounds.size.height > 0.0 ? win.bounds.size.height
+                                                        : [UIScreen mainScreen].bounds.size.height;
+        CGFloat screenW = win.bounds.size.width > 0.0 ? win.bounds.size.width
+                                                      : [UIScreen mainScreen].bounds.size.width;
+
+        // —— 最高优先级：音乐封面被点击放大 → 时间直接缩到最短轴（默认100）——
+        // 每帧读缓存封面的实时 bounds（放大/缩回动画过程中连续判定），不重新遍历视图树。
+        BOOL bigArt = NO;
+        CGFloat artW = 0, artH = 0;
+        UIWindow *artWin = gArtworkWin;
+        if (gArtworkView && !gArtworkView.hidden && gArtworkView.alpha > 0.05 && gArtworkView.window) {
+            artWin = gArtworkView.window;   // 以封面实际所在 window 为准，避免缓存 window 偏差
+            // 双保险：缓存视图若落在壁纸/主屏/控制中心/状态栏/键盘等非锁屏 window，一律不触发
+            BOOL awNoise = BTIsNoiseWindowClass(NSStringFromClass(artWin.class) ?: @"");
+            if (!awNoise) {
+                // 用视觉尺寸（兼容 transform 缩放放大），而非只看 bounds
+                BTVisualSizeInWindow(gArtworkView, artWin, &artW, &artH);
+                // v38：用独立变量名，避免遮蔽 tick 顶部按卡片 window 计算的 screenW/screenH；
+                // 封面可能位于与卡片不同的 window（远程场景），这里以封面实际 window 为准。
+                CGFloat artScreenW = artWin.bounds.size.width > 0 ? artWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+                CGFloat artScreenH = artWin.bounds.size.height > 0 ? artWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+                CGFloat ratio = artW / MAX(artH, 1.0);
+                BOOL squareish = (ratio >= 0.50 && ratio <= 2.0);
+                BOOL fillsWindow = (artW >= artScreenW * 0.98 && artH >= artScreenH * 0.98);
+                // 与 Poll 扫描层完全一致的三分支命中（强类名 / 媒体容器图片 / 锁屏内几何兜底）
+                BOOL strongArt = [gArtworkClass containsString:@"Artwork"] ||
+                                 [gArtworkClass containsString:@"AlbumArt"] ||
+                                 [gArtworkClass containsString:@"CoverView"];
+                BOOL isImageView = [gArtworkView isKindOfClass:[UIImageView class]];
+                BOOL mediaAnc = BTViewHasMediaAncestor(gArtworkView);
+                BOOL isLockWin = (artWin == gContainer.window);
+                BOOL shapeOK = NO;
+                if (strongArt && squareish && !fillsWindow) {
+                    shapeOK = YES;
+                } else if (mediaAnc && isImageView && squareish && !fillsWindow) {
+                    shapeOK = YES;
+                } else if (isLockWin && isImageView && squareish && !fillsWindow &&
+                           artW >= 150.0 && artH >= 120.0 &&
+                           artW <= artScreenW * 0.96 && artH <= artScreenH * 0.65 &&
+                           !BTViewHasNoiseAncestor(gArtworkView)) {
+                    shapeOK = YES;
+                }
+                // 放大判定（满足其一）：
+                //  ① 绝对大：达到大封面几何阈值（w≥150 且 ≥0.45 屏宽等）；
+                //  ② 相对基准放大：卡片内紧凑封面被放大到 ≥2 倍且至少 120pt（动画中途即可跟手触发）。
+                BOOL absBig = BTArtworkLooksBig(artW, artH, artScreenW, artScreenH);
+                BOOL relBig = (gArtworkBaseW > 0.0 &&
+                               artW >= gArtworkBaseW * 2.0 && artW >= 120.0 && artH >= 100.0);
+                if (shapeOK && (absBig || relBig)) bigArt = YES;
+            }
+        }
+        if (bigArt) gArtworkBig = YES;
+        else if (!gArtworkView) gArtworkBig = NO;   // 封面视图被释放/消失
+
+        // v36 层①：全屏模态视图仍在（最近 0.8s 内见过，或刚丢失但在 0.8s 宽限内）→ 缩到最短轴。
+        // 宽限窗口用于跨过系统转场/远程场景重建的短暂空窗，避免动画中途抖动。
+        BOOL fsSeenFresh = (gFullscreenModalView != nil &&
+                            now - gFullscreenModalLastSeen < 0.8 &&
+                            !gFullscreenModalView.hidden && gFullscreenModalView.alpha > 0.05);
+        BOOL fsLostGrace = (gFullscreenLostAt > 0 && now - gFullscreenLostAt < 0.8);
+        BOOL fsActive = fsSeenFresh || fsLostGrace;
+        // v36 层②：音乐 item 发起模态展示（点封面的系统回调）即 arm；
+        // 之后只要全屏模态视图还在/在宽限内就保持；视图连续消失超过 0.8s 才解除 arm（退出全屏）。
+        // 兜底：arm 超过 15s 强制解除，防止任何异常导致时间永久缩在 100（v28 壁纸误判教训）。
+        if (gMusicModalArmed && gMusicModalRequestAt > 0 && now - gMusicModalRequestAt > 15.0) {
+            gMusicModalArmed = NO;
+            gMusicModalRequestAt = 0;
+            gFullscreenLostAt = 0;
+            writeLog(@"[FULLSCREEN-MODAL] arm 超过15s兜底解除（防永久回缩）");
+        } else if (gMusicModalArmed && !fsActive && gFullscreenLostAt > 0 && now - gFullscreenLostAt >= 0.8) {
+            gMusicModalArmed = NO;
+            gMusicModalRequestAt = 0;
+        }
+        BOOL musicModalActive = gMusicModalArmed ||
+                                (gMusicModalRequestAt > 0 && now - gMusicModalRequestAt < 1.2);
+        // v36 层③：isShowingMediaControls=YES 且近期有 nowPlaying item（仅诊断，不单独强触发，避免普通音乐卡误缩）
+        BOOL mediaCtrlActive = (gMediaControlsShowing && gMusicItemPresent &&
+                                now - gMediaControlsAt < 2.0);
+
+        // v39 层④（根治 v37 方向反 / v38 一开音乐就恒 100 两次事故）：
+        //  真机 BigTime.log 03:26:57-03:27:10 点按因果铁证——每次点封面，主卡 PLPlatterView 宿主在
+        //  小封面 300x167@y420 ↔ 大封面 300x137@y450 间精确切换（bottom 都≈587，故 v38 bottom 锚点恒真）。
+        //  方向真值来自 v37 用户反馈：v37 仅在 cardTop=420/bigView167 时缩100，用户称该视觉态为“小封面”，
+        //  而 cardTop=450/137 走碰撞 axis=450 拉长，用户称“大封面”。故 137@450=大封面→缩100，167@420=小封面→回450。
+        //  主判定用“高度+top 双条件 + 连续3帧防抖”的几何状态机 BTMusicGeomExpanded；
+        //  MRU/上层系统状态（BTMusicStateExpanded）作为权威辅助，任一命中即视为大封面。
+        //  小封面静止态（overlap≤30）走 musicCompact 分支明确回 baseAxis=450；上滑侵入时间区(overlap>30)仍走碰撞连续回缩。
+        NSString *musicExpandSrc = nil;
+        BOOL musicStateExpanded = BTMusicStateExpanded(now, &musicExpandSrc);
+        NSString *geomSrc = nil;
+        BOOL musicGeomExpanded = BTMusicGeomExpanded(cardTop, cardH, cardW, screenH, screenW,
+                                                      gMusicItemPresent, now, &geomSrc);
+        BOOL musicExpanded = musicStateExpanded || musicGeomExpanded;
+        // 预计算碰撞几何（仅读取，不应用），用于区分“小封面静止在底部”与“用户上滑卡片侵入时间区”。
+        CGFloat preOverlap = 0.0, preNaturalBottom = 0.0, preLabelTop = 0.0;
+        if (hasCard) {
+            (void)BTShrinkComputeTargetAxis(cardTop, win, &preOverlap, &preNaturalBottom, &preLabelTop);
+        }
+        // 小封面紧凑态：音乐身份在、主卡几何（宽≥0.78屏宽、高110~185，排除64pt通知堆叠小卡）、
+        // 几何稳定为小封面、无系统展开信号，且卡片未显著侵入时间自然底部（overlap≤30，
+        // 真机小封面 y420 时 overlap≈23；上滑到 y360/376 时 overlap≈67/83，不满足，改走碰撞连续回缩）。
+        BOOL musicMainCardShape = (cardW >= screenW * 0.78 && cardH >= 110.0 && cardH <= 185.0);
+        BOOL musicCompact = (gMusicItemPresent && hasCard && musicMainCardShape &&
+                             !musicExpanded && preOverlap <= 30.0);
+
+        CGFloat targetAxis;
+        if (fsActive || musicModalActive) {
+            gShrinkLastFound = now;
+            targetAxis = gShrinkHeight;   // 全屏专辑封面/全屏通知模态：固定缩到最短轴（默认100）
+            gShrinkTargetAxis = targetAxis;
+            double diff = targetAxis - gShrinkAxis;
+            if (fabs(diff) < 0.25) gShrinkAxis = targetAxis;
+            else gShrinkAxis += diff * kBTFollowLerp;
+            if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                gShrinkLastAppliedAxis = gShrinkAxis;
+            }
+            if (now - gShrinkLastTickLog > 1.0) {
+                gShrinkLastTickLog = now;
+                writeLog([NSString stringWithFormat:
+                    @"[SHRINK] FULLSCREEN cls=%@ fs=%d musicModal=%d mediaCtrl=%d targetAxis=%.1f axis=%.1f minAxis=%.0f",
+                    gFullscreenModalClass ?: @"-", fsActive, musicModalActive, mediaCtrlActive,
+                    targetAxis, gShrinkAxis, gShrinkHeight]);
+            }
+        } else if (bigArt) {
+            gShrinkLastFound = now;
+            targetAxis = gShrinkHeight;   // 大封面态固定缩到最短（面板“最短回缩高度”，默认100）
+            gShrinkTargetAxis = targetAxis;
+            double diff = targetAxis - gShrinkAxis;
+            if (fabs(diff) < 0.25) gShrinkAxis = targetAxis;
+            else gShrinkAxis += diff * kBTFollowLerp;
+            if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                gShrinkLastAppliedAxis = gShrinkAxis;
+            }
+            if (now - gShrinkLastTickLog > 1.0) {
+                gShrinkLastTickLog = now;
+                writeLog([NSString stringWithFormat:
+                    @"[SHRINK] BIG-ARTWORK cls=%@ %.0fx%.0f base=%.0fx%.0f card=%@ targetAxis=%.1f axis=%.1f minAxis=%.0f",
+                    gArtworkClass ?: @"?", artW, artH, gArtworkBaseW, gArtworkBaseH,
+                    NSStringFromClass(gMusicCardView.class) ?: @"-",
+                    targetAxis, gShrinkAxis, gShrinkHeight]);
+            }
+        } else if (musicExpanded) {
+            // v38：音乐大封面展开（控制条 bottom 锚定屏底 / 长看状态信号）→ 固定缩到最短轴
+            gShrinkLastFound = now;
+            targetAxis = gShrinkHeight;
+            gShrinkTargetAxis = targetAxis;
+            double diff = targetAxis - gShrinkAxis;
+            if (fabs(diff) < 0.25) gShrinkAxis = targetAxis;
+            else gShrinkAxis += diff * kBTFollowLerp;
+            if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                gShrinkLastAppliedAxis = gShrinkAxis;
+            }
+            if (now - gMusicExpandLastLog > 0.8) {
+                gMusicExpandLastLog = now;
+                writeLog([NSString stringWithFormat:
+                    @"[SHRINK] MUSIC-EXPAND src=%@ geom=%@ cardTop=%.0f cardH=%.0f cardBottom=%.0f cardW=%.0f screenH=%.0f longLook=%d mainLL=%d supp=%d inline=%d modal=%d mruArt=%d mruExp=%d mruLayout=%lld/%lld coverLayout=%lld/%lld actMode=%ld mediaLayout=%lld tap=%.1f targetAxis=%.1f axis=%.1f minAxis=%.0f",
+                    musicExpandSrc.length ? musicExpandSrc : @"-",
+                    geomSrc.length ? geomSrc : @"-",
+                    cardTop, cardH, cardBottom, cardW, screenH,
+                    gMusicLongLookShowing, gMainPageLongLook, gMusicSupplementaryShowing,
+                    gInlineRemoteVisible, gModalRemoteContent,
+                    gMRUShowArtwork, gMRUExpandedContent,
+                    gMRUNowPlayingLayout, gMRUCompactLayout, gMRUCoverLayout, gMRUCoverCompactLayout,
+                    (long)gMusicActivityMode, gMusicMediaLayout,
+                    (gMRUArtworkTapAt > 0 ? now - gMRUArtworkTapAt : -1.0),
+                    targetAxis, gShrinkAxis, gShrinkHeight]);
+            }
+        } else if (musicCompact) {
+            // v39：音乐小封面/紧凑态（真机 300x167@y420，几何稳定为 compact，且无系统展开信号）
+            // → 用户明确要求“小封面复原拉长”，平滑回到基础拉长轴，不走碰撞连续映射。
+            gShrinkLastFound = now;
+            targetAxis = gBTBaseAxis;
+            gShrinkTargetAxis = targetAxis;
+            double diff = targetAxis - gShrinkAxis;
+            if (fabs(diff) < 0.25) gShrinkAxis = targetAxis;
+            else gShrinkAxis += diff * kBTFollowLerp;
+            if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                gShrinkLastAppliedAxis = gShrinkAxis;
+            }
+            if (now - gMusicExpandLastLog > 0.8) {
+                gMusicExpandLastLog = now;
+                writeLog([NSString stringWithFormat:
+                    @"[SHRINK] MUSIC-COMPACT geom=%@ cardTop=%.0f cardH=%.0f cardBottom=%.0f screenH=%.0f → 恢复拉长 targetAxis=%.1f axis=%.1f baseAxis=%.0f",
+                    geomSrc.length ? geomSrc : @"-",
+                    cardTop, cardH, cardBottom, screenH,
+                    targetAxis, gShrinkAxis, gBTBaseAxis]);
+            }
+        } else if (hasCard) {
+            gShrinkLastFound = now;
+            CGFloat overlap = 0, naturalBottom = 0, labelTop = 0;
+            targetAxis = BTShrinkComputeTargetAxis(cardTop, win, &overlap, &naturalBottom, &labelTop);
+            gShrinkTargetAxis = targetAxis;
+
+            // 跟手逼近：系数大、滞后极小；target 本身随卡片连续变化，故手感是连续排斥而非跳变
+            double diff = targetAxis - gShrinkAxis;
+            if (fabs(diff) < 0.25) {
+                gShrinkAxis = targetAxis;
+            } else {
+                gShrinkAxis += diff * kBTFollowLerp;
+            }
+
+            // 仅在轴实际变化时重建字体/布局，静止时不空转渲染
+            if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);  // 顶部固定，只改 HGHT
+                gShrinkLastAppliedAxis = gShrinkAxis;
+            }
+
+            // 诊断日志（0.5s 一条，且轴/卡片顶明显变化才写）：避免每帧刷屏把封面事件冲出日志缓冲
+            static CGFloat sLastLogAxis = -999.0;
+            static CGFloat sLastLogTop = -999.0;
+            if (now - gShrinkLastTickLog > 0.5 &&
+                (fabs(gShrinkAxis - sLastLogAxis) > 1.0 || fabs(cardTop - sLastLogTop) > 2.0)) {
+                gShrinkLastTickLog = now;
+                sLastLogAxis = gShrinkAxis;
+                sLastLogTop = cardTop;
+                writeLog([NSString stringWithFormat:
+                    @"[SHRINK] card=%@ top=%.0f labelTop=%.0f naturalBottom=%.0f overlap=%.0f targetAxis=%.1f axis=%.1f baseAxis=%.0f minAxis=%.0f",
+                    gShrinkCardClass ?: @"?", cardTop, labelTop, naturalBottom, overlap,
+                    targetAxis, gShrinkAxis, gBTBaseAxis, gShrinkHeight]);
+            }
+        } else {
+            // 卡片失效/消失：延迟 kBTRelaxDelay 后平滑回弹到基础拉长态，避免短暂消失抖动
+            if (now - gShrinkLastFound > kBTRelaxDelay) {
+                gShrinkTargetAxis = gBTBaseAxis;
+                double diff = gBTBaseAxis - gShrinkAxis;
+                if (fabs(diff) < 0.25) {
+                    gShrinkAxis = gBTBaseAxis;
+                    BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                    gShrinkLastAppliedAxis = gShrinkAxis;
+                    BTShrinkStopLink();   // 已恢复，暂停省电；下次扫描到卡片再唤醒
+                    return;
+                }
+                gShrinkAxis += diff * kBTRelaxLerp;
+                if (fabs(gShrinkAxis - gShrinkLastAppliedAxis) > 0.15) {
+                    BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
+                    gShrinkLastAppliedAxis = gShrinkAxis;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        // 动画帧异常绝不能拖垮 SpringBoard：停掉动画并复位到基础态
+        writeLog([NSString stringWithFormat:@"[SHRINK-ERR] tick: %@", e]);
+        BTShrinkStopLink();
+        gShrinkCardView = nil;
+        gArtworkView = nil;
+        gMusicCardView = nil;
+        gArtworkBig = NO;
+        gArtworkBaseW = 0.0;
+        gArtworkBaseH = 0.0;
+        gShrinkAxis = gBTBaseAxis;
+        gShrinkTargetAxis = gBTBaseAxis;
+        gShrinkLastAppliedAxis = -1.0;
+        BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
+    }
+}
+
+static void BTShrinkStartAnim(void) {
+    if (gShrinkAnimating) return;
+    gShrinkAnimating = YES;
+    if (!gShrinkLink) {
+        gShrinkLink = [CADisplayLink displayLinkWithTarget:[BTShrinkDriver shared]
+                                                  selector:@selector(tick:)];
+        [gShrinkLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    gShrinkLink.paused = NO;
+}
+
+// v39：主动枚举进程内 MRU 媒体控制器实例，读取 layout/showArtworkView。
+// 这些 VC 作为子 VC 存在于 SpringBoard（CSMediaControlsViewController 持有 _mediaRemoteViewController），
+// 即使其视图是远程场景黑盒，VC 对象本身仍在本进程，KVC/方法调用可直接读到真实布局状态。
+// 用递归遍历所有 window 的 rootViewController.childViewControllers，避免依赖固定类名/层级。
+static void BTEnumMRUControllers(UIViewController *vc, NSMutableArray *out) {
+    if (!vc) return;
+    @try {
+        NSString *cn = NSStringFromClass(vc.class) ?: @"";
+        if ([cn containsString:@"MRUNowPlayingViewController"] ||
+            [cn containsString:@"MRUCoverSheetViewController"] ||
+            [cn containsString:@"MRUActivityNowPlayingViewController"]) {
+            [out addObject:vc];
+        }
+    } @catch (__unused NSException *e) {}
+    for (UIViewController *child in vc.childViewControllers) {
+        BTEnumMRUControllers(child, out);
+    }
+}
+
+static void BTPollMRUState(NSTimeInterval now) {
+    @try {
+        // 一次性枚举相关类的全部方法（真机校准用，30s 节流）。不依赖实例存在——远程渲染场景下
+        // MRU 控制器可能不在 SpringBoard 进程，但类方法清单仍可从运行时拿到，用于下次校准。
+        if (now - gMRUEnumDumpAt > 30.0) {
+            gMRUEnumDumpAt = now;
+            for (NSString *clsName in @[@"MRUNowPlayingViewController",
+                                       @"MRUCoverSheetViewController",
+                                       @"CSRemoteContentInlineManager",
+                                       @"CSMainPageContentViewController",
+                                       @"CSCoverSheetViewController"]) {
+                Class cls = NSClassFromString(clsName);
+                if (!cls) continue;
+                unsigned int mcount = 0;
+                Method *methods = class_copyMethodList(cls, &mcount);
+                NSMutableArray *names = [NSMutableArray array];
+                for (unsigned int i = 0; i < mcount; i++) {
+                    SEL sel = method_getName(methods[i]);
+                    NSString *n = NSStringFromSelector(sel);
+                    if ([n.lowercaseString containsString:@"layout"] ||
+                        [n.lowercaseString containsString:@"artwork"] ||
+                        [n.lowercaseString containsString:@"expand"] ||
+                        [n.lowercaseString containsString:@"inline"] ||
+                        [n.lowercaseString containsString:@"modalremote"] ||
+                        [n.lowercaseString containsString:@"longlook"] ||
+                        [n.lowercaseString containsString:@"media"]) {
+                        [names addObject:n];
+                    }
+                }
+                free(methods);
+                if (names.count) {
+                    writeLog([NSString stringWithFormat:@"[MRU-ENUM] %@: %@",
+                              clsName, [names sortedArrayUsingSelector:@selector(compare:)]]);
+                }
+            }
+        }
+
+        NSMutableArray *found = [NSMutableArray array];
+        for (UIWindow *w in BTAllWindows()) {
+            if (!w || w.hidden || w.alpha <= 0.05) continue;
+            BTEnumMRUControllers(w.rootViewController, found);
+        }
+        if (found.count == 0) return;
+        for (UIViewController *vc in found) {
+            NSString *cn = NSStringFromClass(vc.class) ?: @"";
+            // MRUNowPlayingViewController：layout(long long) + showArtworkView(BOOL)
+            if ([cn containsString:@"MRUNowPlayingViewController"] ||
+                [cn containsString:@"MRUActivityNowPlayingViewController"]) {
+                if ([vc respondsToSelector:@selector(layout)]) {
+                    long long lay = 0;
+                    NSMethodSignature *sig = [vc methodSignatureForSelector:@selector(layout)];
+                    if (sig && strcmp(sig.methodReturnType, @encode(long long)) == 0) {
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setTarget:vc]; [inv setSelector:@selector(layout)];
+                        [inv invoke]; [inv getReturnValue:&lay];
+                    } else {
+                        // 兜底 KVC
+                        id v = [vc valueForKey:@"layout"];
+                        if ([v respondsToSelector:@selector(longLongValue)]) lay = [v longLongValue];
+                    }
+                    if (lay != gMRUNowPlayingLayout) {
+                        if (gMRUCompactLayout == LLONG_MIN) gMRUCompactLayout = lay;  // 首个值作为紧凑基线
+                        gMRUNowPlayingLayout = lay;
+                        gMRUNowPlayingLayoutAt = now;
+                        writeLog([NSString stringWithFormat:@"[MRU-STATE] NowPlaying layout=%lld (compactBase=%lld) cls=%@",
+                                 lay, gMRUCompactLayout, cn]);
+                    } else if (gMRUNowPlayingLayoutAt == 0) {
+                        gMRUNowPlayingLayoutAt = now;
+                    }
+                }
+                if ([vc respondsToSelector:@selector(showArtworkView)]) {
+                    BOOL show = NO;
+                    NSMethodSignature *sig = [vc methodSignatureForSelector:@selector(showArtworkView)];
+                    if (sig && strcmp(sig.methodReturnType, @encode(BOOL)) == 0) {
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setTarget:vc]; [inv setSelector:@selector(showArtworkView)];
+                        [inv invoke]; [inv getReturnValue:&show];
+                    } else {
+                        id v = [vc valueForKey:@"showArtworkView"];
+                        if ([v respondsToSelector:@selector(boolValue)]) show = [v boolValue];
+                    }
+                    if (show != gMRUShowArtwork) {
+                        gMRUShowArtwork = show;
+                        gMRUShowArtworkAt = now;
+                        writeLog([NSString stringWithFormat:@"[MRU-STATE] showArtworkView=%d cls=%@", show, cn]);
+                    }
+                }
+            }
+            // MRUCoverSheetViewController：layout(long long)
+            if ([cn containsString:@"MRUCoverSheetViewController"]) {
+                if ([vc respondsToSelector:@selector(layout)]) {
+                    long long lay = 0;
+                    NSMethodSignature *sig = [vc methodSignatureForSelector:@selector(layout)];
+                    if (sig && strcmp(sig.methodReturnType, @encode(long long)) == 0) {
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setTarget:vc]; [inv setSelector:@selector(layout)];
+                        [inv invoke]; [inv getReturnValue:&lay];
+                    } else {
+                        id v = [vc valueForKey:@"layout"];
+                        if ([v respondsToSelector:@selector(longLongValue)]) lay = [v longLongValue];
+                    }
+                    if (lay != gMRUCoverLayout) {
+                        if (gMRUCoverCompactLayout == LLONG_MIN) gMRUCoverCompactLayout = lay;
+                        gMRUCoverLayout = lay;
+                        gMRUCoverLayoutAt = now;
+                        writeLog([NSString stringWithFormat:@"[MRU-STATE] CoverSheet layout=%lld (compactBase=%lld) cls=%@",
+                                 lay, gMRUCoverCompactLayout, cn]);
+                    }
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        writeLog([NSString stringWithFormat:@"[MRU-ERR] poll: %@", e]);
+    }
+}
+
+// 轮询入口（gTimer 每 0.12s tick 调用 + 通知布局 hook 回调；内部 0.08s 节流）。
+// 职责：低频全树扫描，更新“最靠上卡片”的弱引用缓存并唤醒 displayLink；
+// 真正的连续映射与每帧跟手渲染在 BTShrinkTick 里读缓存卡片的实时 frame 完成。
+static void BTShrinkPoll(void) {
+    // 碰撞回缩（通知/音乐挤压）只属于时间2（axs66 可变字体大时间）；时间1/关闭时立即停掉每帧动画
+    if (gTimeActive != 2) { BTShrinkStopLink(); return; }
+    if (!gShrinkEnabled || !gLockVisible || !gContainer) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - gShrinkLastPoll < kBTFindThrottle) return;
+    gShrinkLastPoll = now;
+
+    @try {
+        // 优先扫时间容器所在的锁屏窗口（通知/音乐卡片与大时间同窗口），兜底 keyWindow
+        UIWindow *win = gContainer.window ?: BTFindKeyWindow();
+        if (!win) return;
+        CGFloat top = CGFLOAT_MAX;
+        NSString *foundClass = nil;
+        UIView *foundCard = nil;
+        BOOL found = BTShrinkScanView(win, win, &top, &foundClass, &foundCard);
+
+        // 扫描“放大的音乐封面” + 紧凑态卡片封面锁定：遍历所有 scene window，
+        // 但严格跳过隐藏 window 与噪声 window（壁纸/主屏/控制中心/状态栏/键盘/切换器等）。
+        // 为什么不再只扫 gContainer.window：真机锁屏音乐封面 MRUArtworkView 通常在 SBCoverSheetWindow，
+        // 但不排除系统把音乐控件放在独立媒体 window；全 window 遍历 + 多重过滤可同时覆盖两种归属。
+        // v28 事故根因是“无差别超大 UIImageView 兜底 + 无 window 黑名单”，并非遍历本身；
+        // 现有防护：window 黑名单、视图噪声类、噪声祖先、fillsWindow 铺满排除、近方形、强类名/媒体容器，
+        // 壁纸窗口 _SBWallpaperSecureWindow 会被黑名单直接跳过，绝不可能再被误判成封面。
+        UIView *bigArt = nil;
+        UIWindow *bigArtWin = nil;
+        NSString *bigArtClass = nil;
+        CGFloat artW = 0, artH = 0;
+        NSMutableArray *cands = [NSMutableArray array];
+        NSMutableArray *bigShapes = [NSMutableArray array];
+        NSMutableArray *scanWins = [NSMutableArray array];
+        BOOL artBig = NO;
+
+        // v36 层①：全 window 扫描全屏模态（CSFullscreenNotificationView/CSModalView）。
+        // 不依赖 gContainer.window 单窗口，也不依赖远程场景内不可见的封面 UIImageView。
+        UIView *fsView = nil; UIWindow *fsWin = nil; NSString *fsClass = nil;
+        for (UIWindow *fw in BTAllWindows()) {
+            if (BTShrinkScanFullscreenModal(fw, &fsView, &fsWin, &fsClass)) break;
+        }
+        if (fsView) {
+            gFullscreenModalView = fsView;
+            gFullscreenModalWin = fsWin;
+            gFullscreenModalClass = fsClass;
+            gFullscreenModalLastSeen = now;
+            gFullscreenLostAt = 0;
+            gShrinkLastFound = now;
+            BTShrinkStartAnim();
+            if (now - gFullscreenLastLog > 1.0) {
+                gFullscreenLastLog = now;
+                CGRect fr = [fsView convertRect:fsView.bounds toView:fsWin];
+                writeLog([NSString stringWithFormat:@"[FULLSCREEN-MODAL] hit=%@ %.0fx%.0f@(%.0f,%.0f) win=%@",
+                          fsClass, fr.size.width, fr.size.height, fr.origin.x, fr.origin.y,
+                          NSStringFromClass(fsWin.class) ?: @"?"]);
+            }
+        } else if (gFullscreenModalView) {
+            // 本轮没扫到：可能是转场/远程场景重建的短暂空窗，也可能是真退出。
+            // 不立即清，记录首次丢失时间，由 tick 用宽限窗口判定；视图已脱离窗口则直接标记。
+            if (gFullscreenModalView.window == nil) {
+                gFullscreenModalView = nil;
+                gFullscreenModalWin = nil;
+                gFullscreenModalClass = nil;
+                gFullscreenLostAt = now;
+            } else if (gFullscreenLostAt == 0) {
+                gFullscreenLostAt = now;
+            }
+        }
+
+        // 主路径：先在“音乐卡片”内锁定封面（紧凑小封面也锁），供 tick 持续跟踪放大。
+        // 这样不依赖封面“已经变大”才被发现：紧凑态记住它的引用与基准尺寸，点放大后同一 view 变大即可识别。
+        UIView *lockArt = nil; NSString *lockClass = nil;
+        CGFloat lockW = 0, lockH = 0; UIView *lockCard = nil; UIWindow *lockWin = nil;
+
+        for (UIWindow *w in BTAllWindows()) {
+            if (!w || w.hidden || w.alpha <= 0.05 || !w.rootViewController.view) continue;
+            NSString *wcn = NSStringFromClass(w.class) ?: @"";
+            if (BTIsNoiseWindowClass(wcn)) continue;
+            [scanWins addObject:wcn];
+            BOOL isLockWin = (w == gContainer.window);
+
+            // ① 已放大的封面（大几何 + 强类名/媒体容器/锁屏几何兜底）
+            UIView *candView = nil; NSString *candClass = nil; CGFloat cw = 0, ch = 0;
+            NSMutableArray *c = [NSMutableArray array];
+            NSMutableArray *sh = [NSMutableArray array];
+            BOOL hit = BTShrinkScanArtwork(w, w, NO, &candView, &candClass, &cw, &ch, c, sh);
+            [cands addObjectsFromArray:c];
+            [bigShapes addObjectsFromArray:sh];
+            if (hit && candView) {
+                // 优先锁屏 window 的命中；同优先级取面积最大；非锁屏 window 仅在锁屏无命中时兜底
+                NSInteger oldPri = (bigArtWin == gContainer.window) ? 2 : 1;
+                NSInteger newPri = isLockWin ? 2 : 1;
+                if (!artBig || newPri > oldPri ||
+                    (newPri == oldPri && cw * ch > artW * artH)) {
+                    artBig = YES; bigArt = candView; bigArtWin = w;
+                    bigArtClass = candClass; artW = cw; artH = ch;
+                }
+            }
+
+            // ② 紧凑态卡片内小封面锁定（真机 MRUArtworkView 约 60pt 也锁），供 tick 跟踪放大
+            UIView *la = nil; NSString *lc = nil; CGFloat lw = 0, lh = 0; UIView *lcard = nil;
+            BTShrinkLockArtworkInCard(w, &la, &lc, &lw, &lh, &lcard);
+            if (la) {
+                NSInteger oldPri = (lockWin == gContainer.window) ? 2 : 1;
+                NSInteger newPri = isLockWin ? 2 : 1;
+                if (!lockArt || newPri > oldPri ||
+                    (newPri == oldPri && lw * lh > lockW * lockH)) {
+                    lockArt = la; lockClass = lc; lockW = lw; lockH = lh;
+                    lockCard = lcard; lockWin = w;
+                }
+            }
+        }
+
+        if (found && foundCard) {
+            gShrinkCardView = foundCard;
+            gShrinkCardWin = win;
+            gShrinkCardClass = foundClass;
+            gShrinkCardTop = top;
+            gShrinkLastFound = now;
+            BTShrinkStartAnim();   // 唤醒每帧驱动（已在跑则无操作）
+            // 扫描详情节流日志（每 2s 最多一条），便于真机确认检测到的卡片类型/顶部
+            if (now - gShrinkLastScanLog > 2.0) {
+                gShrinkLastScanLog = now;
+                writeLog([NSString stringWithFormat:@"[SHRINK-SCAN] hit=%@ top=%.0f", foundClass ?: @"?", top]);
+            }
+        } else {
+            // 当前视图树无卡片：清缓存，tick 会在延迟后平滑恢复（不清 gShrinkLastFound，由 tick 计时）
+            gShrinkCardView = nil;
+            gShrinkCardWin = nil;
+        }
+
+        // 封面缓存 + 诊断：① 全窗口大封面兜底命中优先；② 否则用音乐卡片内锁定的封面（紧凑态也跟踪）
+        if (artBig && bigArt) {
+            gArtworkView = bigArt;
+            gArtworkWin = bigArtWin;   // 修复：必须用封面实际所在 window，而非外层锁屏 win
+            gArtworkClass = bigArtClass;
+            gArtworkW = artW; gArtworkH = artH;
+            gArtworkBig = YES;
+            gShrinkLastFound = now;
+            BTShrinkStartAnim();
+            // 进入放大态边沿：立即 dump 该 window 完整视图树（限频），主日志 + 独立诊断文件各一份
+            if (!gArtworkWasBig) {
+                gArtworkWasBig = YES;
+                if (now - gArtworkLastDump > 1.0) {
+                    gArtworkLastDump = now;
+                    NSString *tree = BTDumpViewTree(bigArtWin, 500, 8000);
+                    NSString *ev = [NSString stringWithFormat:
+                        @"[ARTWORK-EVENT] EXPAND cls=%@ %.0fx%.0f win=%@%@ card=%@ base=%.0fx%.0f wins=[%@] tree=%@",
+                        bigArtClass ?: @"?", artW, artH,
+                        NSStringFromClass(bigArtWin.class),
+                        bigArtWin.isKeyWindow ? @"(key)" : @"",
+                        NSStringFromClass(gMusicCardView.class) ?: @"-",
+                        gArtworkBaseW, gArtworkBaseH,
+                        BTAllWindowsOverview(), tree];
+                    writeLog(ev);
+                    writeArtworkLog(ev);
+                }
+            }
+        } else {
+            // 本轮没扫到“已变大”的封面：优先保留正在跟踪的封面引用（放大动画中/短暂隐藏也不丢）
+            BOOL keepTrack = (gArtworkView && gArtworkView.window);
+            if (!keepTrack && lockArt) {
+                // 缓存失效但音乐卡片内有封面：锁定它（紧凑态），记录基准尺寸，交给 tick 持续跟踪
+                gArtworkView = lockArt;
+                gArtworkWin = lockWin ?: win;   // 封面实际所在 window（可能是独立媒体 window）
+                gArtworkClass = lockClass;
+                gMusicCardView = lockCard;
+                gArtworkW = lockW; gArtworkH = lockH;
+                // 基准只接受紧凑封面（v35 放宽到 ≤180pt，与卡片容器内锁定区间一致；真机 MRUArtworkView 约 60pt），
+                // 避免把放大中途误当基准
+                if (gArtworkBaseW <= 0.0 || (lockW >= 30.0 && lockW <= 180.0)) {
+                    gArtworkBaseW = lockW; gArtworkBaseH = lockH;
+                }
+                gArtworkBig = NO;
+                BTShrinkStartAnim();
+            } else if (keepTrack) {
+                // 同一封面持续跟踪：刷新视觉尺寸；仅当回落到紧凑范围(≤180)才更新基准（自适应不同封面/机型）
+                BTVisualSizeInWindow(gArtworkView, gArtworkWin, &gArtworkW, &gArtworkH);
+                if (gArtworkW >= 30.0 && gArtworkW <= 180.0 &&
+                    gArtworkH >= 30.0 && gArtworkH <= 180.0) {
+                    gArtworkBaseW = gArtworkW;
+                    gArtworkBaseH = gArtworkH;
+                }
+            } else if (gArtworkView) {
+                // 既无有效跟踪封面、卡片内也没有：彻底清理
+                gArtworkView = nil;
+                gArtworkWin = nil;
+                gArtworkClass = nil;
+                gMusicCardView = nil;
+                gArtworkBig = NO;
+                gArtworkBaseW = 0.0;
+                gArtworkBaseH = 0.0;
+            }
+            if (gArtworkWasBig) {
+                gArtworkWasBig = NO;
+                writeLog(@"[ARTWORK-EVENT] COLLAPSE（封面缩回/消失，时间恢复连续映射）");
+                writeArtworkLog(@"[ARTWORK-EVENT] COLLAPSE（封面缩回/消失）");
+            }
+        }
+
+        // 锁屏媒体结构快照（0.5s 节流）：媒体摘要或顶层结构签名变化时写独立诊断文件。
+        // 即使封面没被命中、甚至类名不在关键词表，只要锁屏出现音乐卡/封面（紧凑或放大），
+        // artwork.log 就能留下真实类名/层级/完整视图树。
+        if (win && now - gArtworkLastSnap > 0.5) {
+            gArtworkLastSnap = now;
+            NSString *mediaSig = BTDumpMediaViews(win);
+            NSString *structSig = BTLockStructureSig(win);
+            if (![mediaSig isEqualToString:gArtworkLastMediaSig] ||
+                ![structSig isEqualToString:gArtworkLastStructSig]) {
+                gArtworkLastMediaSig = mediaSig;
+                gArtworkLastStructSig = structSig;
+                // v35：整窗树缩短到 2200 字符（只保留顶层上下文），卡片内部结构改由 CARD-TREE 专项 dump，
+                // 避免 6000 字符被背景/时间/通知列表占满、恰好截断在 NCNotificationListCell 层看不到封面。
+                NSString *snap = [NSString stringWithFormat:
+                    @"[MEDIA-SNAP] win=%@ key=%d media=[%@] struct=[%@] tree=%@",
+                    NSStringFromClass(win.class), win.isKeyWindow,
+                    mediaSig.length ? mediaSig : @"（无媒体视图）",
+                    structSig,
+                    BTDumpViewTree(win, 200, 2200)];
+                writeArtworkLog(snap);
+                // 卡片子树专项 dump（含封面类名/尺寸/祖先链/身份 KVC），仅在结构变化时写，避免刷屏
+                NSString *cardTree = BTDumpCardSubtrees(win, 4);
+                if (cardTree.length) {
+                    writeArtworkLog([NSString stringWithFormat:@"[CARD-TREE] win=%@%@",
+                                     NSStringFromClass(win.class), cardTree]);
+                }
+            }
+        }
+
+        // 封面诊断日志（每 2s 一条，无条件）：大封面命中 + 卡片锁定封面/基准 + 候选 + 媒体摘要 + 大形状 + 全图片视图
+        if (now - gArtworkLastLog > 2.0) {
+            gArtworkLastLog = now;
+            NSString *scanWinDesc = scanWins.count ? [scanWins componentsJoinedByString:@","] : @"(无)";
+            // v35：汇总所有非噪声 window 内的近方形 UIImageView（不要求已认定为封面），定位真实封面类名/window
+            NSMutableArray<NSString *> *imgAll = [NSMutableArray array];
+            for (UIWindow *iw in BTAllWindows()) {
+                if (!iw || iw.hidden || iw.alpha <= 0.05 || !iw.rootViewController.view) continue;
+                if (BTIsNoiseWindowClass(NSStringFromClass(iw.class) ?: @"")) continue;
+                NSString *isig = BTCollectImageShapes(iw);
+                if (isig.length) [imgAll addObject:isig];
+            }
+            NSString *imgDesc = imgAll.count ? [imgAll componentsJoinedByString:@" || "] : @"";
+            NSString *scanLine = [NSString stringWithFormat:
+                @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f hitWin=%@ rootWin=%@ scan=[%@] | lock=%@ %.0fx%.0f lockWin=%@ base=%.0fx%.0f card=%@ | candidates=[%@] | media=[%@] | bigShapes=[%@] | imgs=[%@]",
+                artBig, bigArtClass ?: @"-", artW, artH,
+                bigArtWin ? NSStringFromClass(bigArtWin.class) : @"-",
+                win ? NSStringFromClass(win.class) : @"-",
+                scanWinDesc,
+                lockClass ?: @"-(无卡片封面)", lockW, lockH,
+                lockWin ? NSStringFromClass(lockWin.class) : @"-",
+                gArtworkBaseW, gArtworkBaseH,
+                lockCard ? NSStringFromClass(lockCard.class) : @"-",
+                cands.count ? [cands componentsJoinedByString:@" | "] : @"",
+                gArtworkLastMediaSig.length ? gArtworkLastMediaSig : @"",
+                bigShapes.count ? [bigShapes componentsJoinedByString:@" | "] : @"",
+                imgDesc];
+            // 周期扫描只写主日志（面板“运行日志”区取末尾 40000 字节，含 imgs）；
+            // 不写 artwork.log——该文件有 512K 轮转，高频长行只会把 CARD-TREE/EXPAND 等关键事件冲掉。
+            writeLog(scanLine);
+        }
+
+        // v37：音乐大内容宿主扫描 + 音乐结构专项 dump（仅在已确认音乐 item 存在时，避免无谓遍历）。
+        // 大内容宿主供 tick 几何触发；结构 dump 限频 1s，专门补“远程封面宿主看不到”的诊断盲区。
+        if (gMusicItemPresent && win) {
+            BTScanMusicBigContent(win, now);
+            if (now - gMusicStructDumpAt > 1.0) {
+                gMusicStructDumpAt = now;
+                NSString *tree = BTDumpMusicStructure(win);
+                writeLog([NSString stringWithFormat:@"[MUSIC-TREE] win=%@ %@",
+                          NSStringFromClass(win.class) ?: @"?", tree]);
+            }
+        }
+
+        // v39：无论是否已确认 music item，都主动枚举 MRU 控制器（音乐可能刚出现、addItem 尚未触发）
+        BTPollMRUState(now);
+
+        // v38 兜底：锁屏静置/息屏时系统会暂停 CADisplayLink（真机 BigTime(9).log：02:35:57 后
+        // tick 静默 106s、axis 冻结在 100，而 Poll 的 NSTimer 仍每 0.08s 扫描）。
+        // 若 tick 心跳超过 0.5s 未更新，说明 display link 被暂停/停止，由 Poll 直接驱动一次
+        // 决策+应用（Poll 约 8~12fps，kBTFollowLerp=0.55 下 3~4 次即收敛），保证大封面/小封面切换不冻结。
+        // 条件用 gShrinkLastFound 宽限窗口（而非 gShrinkCardView 非空）：卡片刚消失的 kBTRelaxDelay
+        // 内缓存会被 Poll 清空，但 tick 的 else 分支仍需驱动平滑回弹，故在“最近见过卡片”的 1.0s 内都兜底；
+        // 完全无卡片（从未出现/已回弹停止）时不兜底，避免空转重建字体。
+        if (gShrinkLastFound > 0 && now - gShrinkTickHeartbeat > 0.5 &&
+            now - gShrinkLastFound < 1.0) {
+            BTShrinkTick(nil);
+        }
+    } @catch (NSException *e) {
+        // 视图树遍历异常绝不影响锁屏主流程：记录并保持当前状态，下轮再试
+        writeLog([NSString stringWithFormat:@"[SHRINK-ERR] poll: %@", e]);
+    }
+}
+
+// 通知布局 hook 回调：只做轻量调度（节流由 Poll 内部保证）
+static void BTShrinkSchedulePoll(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ BTShrinkPoll(); });
+}
+
+// 锁屏消失/解锁：停止动画并复位，下次出现重新检测
+static void BTShrinkReset(void) {
+    BTShrinkStopLink();
+    gShrinkCardView = nil;
+    gShrinkCardWin = nil;
+    gShrinkCardClass = nil;
+    gShrinkCardTop = CGFLOAT_MAX;
+    gArtworkView = nil;
+    gArtworkWin = nil;
+    gMusicCardView = nil;
+    gArtworkClass = nil;
+    gArtworkBig = NO;
+    gArtworkWasBig = NO;
+    gArtworkW = 0; gArtworkH = 0;
+    gArtworkBaseW = 0; gArtworkBaseH = 0;
+    gArtworkLastMediaSig = nil;
+    gArtworkLastStructSig = nil;
+    gArtworkLastSnap = 0;
+    // v36 全屏模态/音乐 item 状态一并复位（解锁/锁屏消失时）
+    gFullscreenModalView = nil;
+    gFullscreenModalWin = nil;
+    gFullscreenModalClass = nil;
+    gFullscreenModalLastSeen = 0;
+    gFullscreenLostAt = 0;
+    gMusicModalRequestAt = 0;
+    gMusicModalArmed = NO;
+    gMusicNowPlayingAt = 0;
+    gMediaControlsShowing = NO;
+    gMediaControlsAt = 0;
+    // v37 音乐展开多信号状态一并复位
+    gMusicLongLookShowing = NO; gMusicLongLookAt = 0;
+    gMusicSupplementaryShowing = NO; gMusicSupplementaryAt = 0;
+    gMusicAdjunctVisible = NO; gMusicAdjunctAt = 0;
+    gMusicActivityMode = -1; gMusicActivityModeAt = 0;
+    gMusicMediaLayout = -1; gMusicMediaLayoutAt = 0;
+    gMusicInteractionAt = 0;
+    gMusicExpandLastLog = 0; gMusicStructDumpAt = 0;
+    gMusicBigContentView = nil; gMusicBigContentW = 0; gMusicBigContentH = 0; gMusicBigContentAt = 0;
+    // v39 MRU/上层状态复位（保留 compact 基线，避免下次重新把首个值误判为展开）
+    gMRUNowPlayingLayout = LLONG_MIN; gMRUNowPlayingLayoutAt = 0;
+    gMRUShowArtwork = NO; gMRUShowArtworkAt = 0;
+    gMRUCoverLayout = LLONG_MIN; gMRUCoverLayoutAt = 0;
+    gMRUArtworkTapAt = 0;
+    gMRUExpandedContent = NO; gMRUExpandedContentAt = 0;
+    gInlineRemoteVisible = NO; gInlineRemoteAt = 0;
+    gModalRemoteContent = NO; gModalRemoteAt = 0;
+    gMainPageLongLook = NO; gMainPageLongLookAt = 0;
+    gMainPageMediaShowing = NO; gMainPageMediaAt = 0;
+    gMusicCoverExpanded = NO; gMusicCoverExpandedAt = 0; gMusicCoverCollapsedAt = 0;
+    // v39 几何二态状态机复位（锁屏消失/解锁时）
+    gMusicGeomExpanded = NO; gMusicGeomCandidate = NO; gMusicGeomCandidateFrames = 0;
+    gMusicGeomLastTop = -1.0; gMusicGeomLastH = 0.0;
+    gShrinkAxis = gBTBaseAxis;
+    gShrinkTargetAxis = gBTBaseAxis;
+    gShrinkLastAppliedAxis = -1.0;
+    gShrinkLastFound = 0;
 }
 
 // ===================== 样式应用（必须主线程） =====================
@@ -1408,6 +3798,7 @@ static void applyStyles(void) {
     BOOL masterOn = prefEnabled();
     if (!masterOn) {
         // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
+        BTShrinkStopLink();   // 停掉时间2的通知/音乐回缩每帧动画，避免隐藏后空转
         gContainer.hidden = YES;
         restoreNativeTime();
         restoreDateWeekNative();
@@ -1435,26 +3826,106 @@ static void applyStyles(void) {
     // 去月日开关（中文模式）：与英文开关互斥——英文开启时本开关自动失效（强制按英文显示）
     gDateCompact = (readInt(prefs, @"DateCompact", 0) != 0) && !gDateWeekEnglish;
 
-    // 时间1 激活组；时间1 拆分开关（时间1 无拉伸/玻璃）
-    gTimeActive = resolveTimeActive(prefs);
-    gTimeSplit = (readInt(prefs, @"TimeSplit", 0) == 1);
+    // ===================== 时间1 / 时间2 互锁三态（合并自 LockTime v1.1.0-6 + BigTime v39） =====================
+    // mode：0=都关（恢复原生）；1=时间1 普通自定义时间（LockTime 原能力，可拆分/双段样式/自定义字体）；
+    //       2=时间2 axs66 可变字体大时间（高度/宽度/粗细/字号/顶部/颜色，通知音乐碰撞回缩默认开启且不暴露开关）。
+    gTimeActive = resolveTimeMode(prefs);
+    gTimeSplit = (gTimeActive == 1 && (readInt(prefs, @"TimeSplit", 0) == 1));
 
     // 系统原生小组件垂直偏移与锁头位置缩放（不影响自定义标签）
     readWidgetOffsets();
     sweepWidgetViews();
     hideLockScreenExtras();
 
-    // —— 时间：按激活组渲染（时间1 / 时间2 互斥；玻璃效果参考 BigTime） ——
-    CGFloat hX, hY, mX, mY, hS, mS;
-    NSInteger hW, mW;
+    // 时间1 双段样式缓存（仅 mode=1 使用）
+    CGFloat hX = 100, hY = 60, mX = 125, mY = 60, hS = 18, mS = 18;
+    NSInteger hW = 4, mW = 4;
     UIColor *hColor = nil, *mColor = nil;
     NSString *hFont = @"", *mFont = @"";
     BOOL activeSplit = NO;
 
-    if (gTimeActive == 1) {
-        // 时间1（v48 样式）：位置 TimeXY 一个设置项——不拆分填 “X,Y”；
-        // 拆分填 “时钟X,时钟Y/分钟X,分钟Y”（斜杠前时钟后分钟）；分钟段留空 = 时钟 X+25、Y 相同
-        NSArray<NSString *> *xyParts = splitPair([prefs isKindOfClass:[NSDictionary class]] ? prefs[@"TimeXY"] : nil);
+    if (gTimeActive == 2) {
+        // ===================== 时间2：axs66 可变字体大时间（BigTime v39 已验收） =====================
+        // 出厂默认对齐真机 v39 验收值：HGHT=450 / wdth=100 / wght=400 / 字号=100 / 居中0.5 / 顶部118 / 白。
+        CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 450.0);   // HGHT 高度轴 100~500
+        if (btHeight < 100.0) btHeight = 100.0;
+        if (btHeight > 500.0) btHeight = 500.0;
+        CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
+        if (btWidth < 60.0) btWidth = 60.0;
+        if (btWidth > 100.0) btWidth = 100.0;
+        CGFloat btWeight = (CGFloat)readFloat(prefs, @"BTWeight", 400.0);   // wght 粗细轴 1~1000
+        if (btWeight < 1.0) btWeight = 1.0;
+        if (btWeight > 1000.0) btWeight = 1000.0;
+        CGFloat btSize   = (CGFloat)readFloat(prefs, @"BTFontSize", 100.0); // 字号（真机验收 100）
+        CGFloat btCenterX = (CGFloat)readFloat(prefs, @"BTCenterX", 0.5);   // 水平中心比例（面板不暴露，固定默认居中）
+        CGFloat btTopY   = (CGFloat)readFloat(prefs, @"BTTopY", 118.0);     // 顶部 Y（pt）
+        UIColor *btColor = parseHexColor(prefs[@"BTColorHex"] ?: @"FFFFFF", prefs, @"BTColorHex");
+        if (!btColor) btColor = [UIColor whiteColor];
+
+        // 通知/音乐碰撞回缩：面板不显示开关，默认开启；最短轴固定 100（“其他保持默认”）。
+        gShrinkEnabled = YES;
+        gShrinkHeight = 100.0;
+
+        // 写入渲染缓存（回缩动画每帧复用，不读 plist）
+        gBTWidth = btWidth;
+        gBTWeight = btWeight;
+        gBTSize = btSize;
+        gBTCenterX = btCenterX;
+        gBTContainerW = containerW;
+        gBTColor = btColor;
+        gBTBaseAxis = btHeight;
+        gBTBaseTopY = btTopY;
+
+        // 碰撞几何：实测基础轴与最短轴下的字形高度（供连续映射反算 HGHT）
+        gBTBaseGlyphH = BTMeasureAxisGlyphH(gBTBaseAxis);
+        gBTMinGlyphH = BTMeasureAxisGlyphH(gShrinkHeight);
+        if (gBTMinGlyphH > gBTBaseGlyphH) gBTMinGlyphH = gBTBaseGlyphH;
+
+        gHourLabel.hidden = NO;
+        gMinuteLabel.hidden = YES;
+
+        // 配置变化/锁屏出现时的权威刷新：动画未在跑就直接对齐基础轴（顶部恒为 btTopY，不上移）；
+        // 若 displayLink 正在跟手动画，则保留当前 gShrinkAxis，避免打断拖动中的连续回缩。
+        if (!gShrinkAnimating) {
+            gShrinkAxis = btHeight;
+            gShrinkTargetAxis = btHeight;
+            gShrinkLastAppliedAxis = -1.0;
+        }
+        CGFloat renderAxis = gShrinkAnimating ? gShrinkAxis : btHeight;
+        BTApplyTimeLayout(renderAxis, btTopY);
+        gShrinkLastAppliedAxis = renderAxis;
+
+        static NSString *lastBTKey = nil;
+        NSString *curKey = [NSString stringWithFormat:@"%.1f|%.1f|%.1f|%.1f|%.3f|%.1f|%@|shrink%d:%.0f",
+                            btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
+                            prefs[@"BTColorHex"] ?: @"",
+                            gShrinkEnabled, gShrinkHeight];
+        if (![curKey isEqualToString:lastBTKey]) {
+            lastBTKey = curKey;
+            UIFont *cf = gHourLabel.font;
+            writeLog([NSString stringWithFormat:
+                @"[BT-STYLE] 时间2 HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f labelFrame=%@ containerW=%.0f shrink=%d minAxis=%.0f baseGlyphH=%.1f minGlyphH=%.1f renderAxis=%.0f anchor=%@",
+                btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
+                prefs[@"BTColorHex"] ?: @"FFFFFF",
+                cf.fontName ?: @"SYSTEM-FALLBACK",
+                cf.lineHeight, NSStringFromCGRect(gHourLabel.frame), containerW,
+                gShrinkEnabled, gShrinkHeight, gBTBaseGlyphH, gBTMinGlyphH, renderAxis,
+                gAnchorView ? NSStringFromCGRect(gAnchorView.bounds) : @"nil"]);
+        }
+        // 锁屏出现/配置刷新后立即轮询一次（内部有节流，首次 gShrinkLastPoll=0 会执行）
+        BTShrinkPoll();
+    } else if (gTimeActive == 1) {
+        // ===================== 时间1：LockTime 普通自定义时间（v1.1.0-6 原逻辑，零回归） =====================
+        // 先停掉时间2的回缩动画并清空 BT 自绘通道，让 gHourLabel 回到 UILabel 原生绘制
+        BTShrinkStopLink();
+        BTShrinkReset();
+        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+            ((BTTimeLabel *)gHourLabel).btText = nil;
+            ((BTTimeLabel *)gHourLabel).btFont = nil;
+        }
+
+        // 位置 TimeXY：不拆分填 “X,Y”；拆分填 “时钟X,时钟Y/分钟X,分钟Y”（斜杠前时钟后分钟）
+        NSArray<NSString *> *xyParts = splitPair(prefs[@"TimeXY"]);
         parseXY(xyParts[0], 100, 60, &hX, &hY);   // 默认与面板一致：100,60
         if (gTimeSplit) {
             parseXY(xyParts[1], hX + 25, hY, &mX, &mY);
@@ -1462,21 +3933,12 @@ static void applyStyles(void) {
             mX = hX; mY = hY;
         }
         // 时钟字号/颜色；分钟完全继承时钟（字号/粗细/颜色/字体一致，仅位置独立）
-        readSizeWeightPair(prefs, @"Time", 18, 4, 18, 4, &hS, &hW, &mS, &mW);   // 默认 18,4（与面板一致）
+        readSizeWeightPair(prefs, @"Time", 18, 4, 18, 4, &hS, &hW, &mS, &mW);
         readHexColorPair(prefs, @"Time", &hColor, &mColor);
         readFontPair(prefs, @"Time", &hFont, &mFont);
         if (gTimeSplit) { mS = hS; mW = hW; mColor = hColor; mFont = hFont; }
         activeSplit = gTimeSplit;
-    } else {
-        // 时间1 关闭：不显示自定义时间，并恢复系统原生时间（此前可能已被本插件隐藏）
-        hX = 100; hY = 60; mX = 125; mY = 60; hS = 18; mS = 18; hW = 4; mW = 4;
-        gHourLabel.hidden = YES;
-        gMinuteLabel.hidden = YES;
-        restoreNativeTime();
-    }
 
-    // 渲染时间（时间1：无拉伸无玻璃）
-    if (gTimeActive != 0) {
         gHourLabel.hidden = NO;
         placeCentered(gHourLabel, hX, hY, hS + 10, containerW);
         gHourLabel.font = resolveTimeLabelFontFile(hFont, hS, hW);
@@ -1492,6 +3954,17 @@ static void applyStyles(void) {
         } else {
             gMinuteLabel.hidden = YES;
         }
+    } else {
+        // ===================== 时间1/时间2 都关闭：隐藏自定义时间，恢复系统原生时间 =====================
+        BTShrinkStopLink();
+        BTShrinkReset();
+        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+            ((BTTimeLabel *)gHourLabel).btText = nil;
+            ((BTTimeLabel *)gHourLabel).btFont = nil;
+        }
+        gHourLabel.hidden = YES;
+        gMinuteLabel.hidden = YES;
+        restoreNativeTime();
     }
 
     // —— 日期 / 星期 / 农历（同一设置组，共用总开关与英文开关） ——
@@ -1540,7 +4013,7 @@ static void applyStyles(void) {
         layoutDateWeekViews(containerW);
     }
 
-    // —— 自定义文本（内容可在面板填写；留空则不显示；XY 合并项 “X,Y”） ——
+    // —— 自定义文本（内容可在面板填写；留空则不显示；XY 合并项 “X,Y”）；时间1/时间2 下均保留 ——
     id ct = prefs[@"CustomText"];
     gCustomText = ([ct isKindOfClass:[NSString class]]) ? ct : @"";
     CGFloat cX, cY, cS;
@@ -1553,10 +4026,9 @@ static void applyStyles(void) {
 
     refreshTexts();
     writeLog([NSString stringWithFormat:
-        @"[STYLE] 激活=%ld 拆分=%d 时(%.0f,%.0f,%.0f) 分(%.0f,%.0f,%.0f) 农历=%d 日期星期EN=%d 开关=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
-        (long)gTimeActive, gTimeSplit, hX, hY, hS, mX, mY, mS,
-        gLunarEnabled,
-        gDateWeekEnglish, gDateWeekEnabled, gLockX, gLockY, gLockScale]);
+        @"[STYLE] 时间模式=%ld(0关/1时间1/2时间2) 拆分=%d 日期星期=%d 农历=%d 日期星期EN=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
+        (long)gTimeActive, gTimeSplit, gDateWeekEnabled, gLunarEnabled,
+        gDateWeekEnglish, gLockX, gLockY, gLockScale]);
 }
 
 // ===================== 定时器（GCD，仅锁屏可见时运行，主线程队列） =====================
@@ -1581,6 +4053,8 @@ static void startTimerIfNeeded(void) {
         }
         // 高频：仅重放缓存指针，把 widget / 锁头位置即时钉回
         replayCachedTracks();
+        // 通知/音乐卡片出现/消失检测（内部 0.2s 节流，命中后驱动回缩动画）
+        BTShrinkPoll();
         gExtraTick++;
         if (gExtraTick % 4 == 0) {
             // 每 ~0.5s 全树发现新实例并补套偏移
@@ -1591,9 +4065,18 @@ static void startTimerIfNeeded(void) {
             // （v1.0.0-36：由 %8 提到 %4，缩短充电图标出现后到被覆盖的窗口期）
             hideLockScreenExtras();
         }
-        // 诊断：每 5 秒记录一次锚点父链 transform，上滑/解锁动画时观察 tx/ty 是否变化
+        // 诊断：锚点父链仅在“发生变化”时记录（静止不刷屏，避免超长 chain 冲掉封面 EXPAND 事件）；
+        // 另每 ~30s 一条轻量心跳，证明定时器存活。
         if (gAnchorView && (++gAnchorTick % 40 == 0)) {
-            writeLog([NSString stringWithFormat:@"[ANCHOR-TICK] chain=%@", describeViewChain(gAnchorView)]);
+            NSString *chain = describeViewChain(gAnchorView);
+            static NSString *lastAnchorChain = nil;
+            static NSInteger anchorHeartbeat = 0;
+            if (![chain isEqualToString:lastAnchorChain]) {
+                lastAnchorChain = chain;
+                writeLog([NSString stringWithFormat:@"[ANCHOR-CHG] chain=%@", chain]);
+            } else if ((++anchorHeartbeat % 6) == 0) {
+                writeLog(@"[ANCHOR-OK] 锚点父链无变化");
+            }
         }
     });
     dispatch_resume(gTimer);
@@ -1626,6 +4109,7 @@ static void lockScreenDidDisappear(NSString *source) {
     writeLog([NSString stringWithFormat:@"[DISAPPEAR] source=%@", source]);
     dispatch_async(dispatch_get_main_queue(), ^{
         stopTimer();
+        BTShrinkReset();
         gContainer.hidden = YES;
     });
 }
@@ -1643,7 +4127,8 @@ static void prefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
             hideLockScreenExtras();
             sweepWidgetViews();
         } else {
-            // 总开关关闭：恢复系统原生时间/日期/小组件/锁头/附加元素
+            // 总开关关闭：停掉时间2回缩动画，恢复系统原生时间/日期/小组件/锁头/附加元素
+            BTShrinkStopLink();
             restoreNativeTime();
             restoreDateWeekNative();
             restoreAllWidgetFrames();
@@ -1663,14 +4148,15 @@ static BOOL gTimeRestoring = NO;
     // 时间1 开启时才强制隐藏原生时间视图；时间1 关闭 / 总开关关闭：
     // 先主动把容器恢复显示（此前可能被本插件强设 hidden=YES 后系统状态不同步），再放行系统控制
     if (prefEnabled() && gTimeActive != 0) {
-        %orig(YES);
+        hidden = YES;
+        %orig;
     } else {
         if (!gTimeRestoring) {
             gTimeRestoring = YES;
             if ([(UIView *)self isHidden]) [(UIView *)self setHidden:NO];
             gTimeRestoring = NO;
         }
-        %orig(hidden);
+        %orig;
     }
 }
 - (void)layoutSubviews {
@@ -1688,14 +4174,15 @@ static BOOL gDateRestoring = NO;
 - (void)setHidden:(BOOL)hidden {
     // 日期星期总开关开启时才强制隐藏日期容器；关闭 / 总开关关闭：先恢复容器再放行
     if (prefEnabled() && gDateWeekEnabled) {
-        %orig(YES);
+        hidden = YES;
+        %orig;
     } else {
         if (!gDateRestoring) {
             gDateRestoring = YES;
             if ([(UIView *)self isHidden]) [(UIView *)self setHidden:NO];
             gDateRestoring = NO;
         }
-        %orig(hidden);
+        %orig;
     }
 }
 - (void)layoutSubviews {
@@ -1708,21 +4195,23 @@ static BOOL gDateRestoring = NO;
 }
 %end
 
-// ===================== hook：原生解锁提示词专用容器（LockTime(9).log 实证两条父链） =====================
+// ===================== hook：原生解锁提示词专用容器（BigTime(9).log 实证两条父链） =====================
 // CSTeachableMomentsContainerView：教学提示容器（“向上轻扫以解锁/打开”），frame 0,0 时会被
 //   坐标判定误排除，系统重设文本 / 重排后标签会再次显示；在容器自身布局回调内持续强制隐藏。
 // CSProminentTextElementView：顶部主提示容器（旧父链 _UIAnimatingLabel），同口径持续隐藏。
 // 只隐藏这两个提示专用容器，不碰通知列表、计数指示器与自定义标签。
 %hook CSTeachableMomentsContainerView
 - (void)setHidden:(BOOL)hidden {
-    if (prefEnabled()) { %orig(YES); } else { %orig(hidden); }
+    // 先把参数存入局部变量再 %orig，兼容各版本 logos 对 %orig(字面量) 的解析
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
 }
 - (void)willMoveToWindow:(UIWindow *)newWindow {
-    %orig(newWindow);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
-    %orig(newSuperview);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didMoveToWindow {
@@ -1734,12 +4223,12 @@ static BOOL gDateRestoring = NO;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didAddSubview:(UIView *)subview {
-    %orig(subview);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 %end
 
-// CSProminentTextElementView：iOS17 真机日志实证（LockTime(4).log）该容器只承载
+// CSProminentTextElementView：iOS17 真机日志实证（BigTime(4).log）该容器只承载
 // “向上轻扫以解锁”提示词与“目前电量xx%”充电文字（_UIAnimatingLabel 直接挂在它下面），
 // 不含时间（CSProminentTimeView）也不含日期星期（CSProminentSubtitleDateView）。
 // 因此恢复 v48 的容器级无条件隐藏：若按文本条件放行，首帧容器 text 尚未挂载时
@@ -1747,14 +4236,15 @@ static BOOL gDateRestoring = NO;
 // hook（gDateWeekEnabled 条件）独立负责，不受此处影响。
 %hook CSProminentTextElementView
 - (void)setHidden:(BOOL)hidden {
-    if (prefEnabled()) { %orig(YES); } else { %orig(hidden); }
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
 }
 - (void)willMoveToWindow:(UIWindow *)newWindow {
-    %orig(newWindow);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
-    %orig(newSuperview);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didMoveToWindow {
@@ -1766,7 +4256,7 @@ static BOOL gDateRestoring = NO;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didAddSubview:(UIView *)subview {
-    %orig(subview);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 %end
@@ -1776,10 +4266,11 @@ static BOOL gDateRestoring = NO;
 // 电量文字另由 hideLockScreenExtras 的 matchesBatteryPercentText 兜底隐藏。
 %hook CSBatteryChargingView
 - (void)setHidden:(BOOL)hidden {
-    if (prefEnabled()) { %orig(YES); } else { %orig(hidden); }
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
 }
 - (void)willMoveToWindow:(UIWindow *)newWindow {
-    %orig(newWindow);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didMoveToWindow {
@@ -1791,14 +4282,15 @@ static BOOL gDateRestoring = NO;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 - (void)didAddSubview:(UIView *)subview {
-    %orig(subview);
+    %orig;
     if (prefEnabled()) [(UIView *)self setHidden:YES];
 }
 %end
 
 %hook CSBatteryChargingRingView
 - (void)setHidden:(BOOL)hidden {
-    if (prefEnabled()) { %orig(YES); } else { %orig(hidden); }
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
 }
 - (void)layoutSubviews {
     %orig;
@@ -1821,7 +4313,7 @@ static BOOL gDateRestoring = NO;
 // 再交给原实现；只改 y、不碰 x/w/h（X 与宽高始终跟随系统布局），带重入标志防递归。
 - (void)setFrame:(CGRect)frame {
     if (ltApplyingWidgetFrame || !prefEnabled() || gWidgetOffset == 0) {
-        %orig(frame);
+        %orig;
         return;
     }
     NSValue *cached = objc_getAssociatedObject(self, kWidgetOriginalFrameKey);
@@ -1832,20 +4324,20 @@ static BOOL gDateRestoring = NO;
             CGRect nf = frame;
             nf.origin.y = orig.origin.y + gWidgetOffset;
             ltApplyingWidgetFrame = YES;
-            %orig(nf);
+            %orig;
             ltApplyingWidgetFrame = NO;
             return;
         }
     }
-    %orig(frame);
+    %orig;
 }
 - (void)willMoveToWindow:(UIWindow *)newWindow {
-    %orig(newWindow);
+    %orig;
     if (!prefEnabled()) return;
     applyWidgetOffset((UIView *)self);
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
-    %orig(newSuperview);
+    %orig;
     if (!prefEnabled()) return;
     applyWidgetOffset((UIView *)self);
 }
@@ -1861,13 +4353,13 @@ static BOOL gDateRestoring = NO;
     applyWidgetOffset((UIView *)self);
 }
 - (void)didAddSubview:(UIView *)subview {
-    %orig(subview);
+    %orig;
     if (!prefEnabled()) return;
     applyWidgetOffset((UIView *)self);
 }
 %end
 
-// ===================== hook：原生锁头 SBUIProudLockIconView（LockTime(5).log 实证） =====================
+// ===================== hook：原生锁头 SBUIProudLockIconView（BigTime(5).log 实证） =====================
 // 该视图自身就是锁头宽条容器（内部图形自绘、无子视图），系统每次 layoutSubviews 会按原始约束
 // 重置 center/transform；在其自身布局回调内立即重放位置与缩放，避免解锁动画期间闪回原位。
 // 高频布局回调内不重读磁盘偏好（参数已由 applyStyles / prefsChanged / 定时器刷新到全局）。
@@ -1934,29 +4426,123 @@ static BOOL gDateRestoring = NO;
 // 系统每次布局（亮屏、解锁失败状态切换、通知出现/消失）前后都即时重放已移动视图的位置，
 // 避免系统重排把 widget / 锁头先复位到原生位置再被定时器拉回而闪一下。
 %hook SBDashBoardViewController
-- (void)viewDidAppear:(BOOL)animated  { %orig(animated); lockScreenDidAppear(@"hook:SBDashBoardViewController.viewDidAppear"); }
-- (void)viewDidDisappear:(BOOL)animated { %orig(animated); lockScreenDidDisappear(@"hook:SBDashBoardViewController.viewDidDisappear"); }
-- (void)viewWillLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
-- (void)viewDidLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    lockScreenDidAppear(@"hook:SBDashBoardViewController.viewDidAppear");
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    lockScreenDidDisappear(@"hook:SBDashBoardViewController.viewDidDisappear");
+}
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
 %end
 
 %hook SBFLockScreenController
-- (void)viewDidAppear:(BOOL)animated  { %orig(animated); lockScreenDidAppear(@"hook:SBFLockScreenController.viewDidAppear"); }
-- (void)viewDidDisappear:(BOOL)animated { %orig(animated); lockScreenDidDisappear(@"hook:SBFLockScreenController.viewDidDisappear"); }
-- (void)viewWillLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
-- (void)viewDidLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    lockScreenDidAppear(@"hook:SBFLockScreenController.viewDidAppear");
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    lockScreenDidDisappear(@"hook:SBFLockScreenController.viewDidDisappear");
+}
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
 %end
 
 // 参考插件实证的锁屏组合列表 / 通知结构列表控制器，借用其布局回调时机扩大重放覆盖面
 // （只触发全局重放，不移动通知列表与计数指示器）
 %hook CSCombinedListViewController
-- (void)viewWillLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
-- (void)viewDidLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+// v36：记录“正在显示媒体控件”状态（只读 getter，不改返回值），作为全屏专辑封面的辅助信号
+- (BOOL)isShowingMediaControls {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gMediaControlsShowing) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] isShowingMediaControls=%d", r]);
+            }
+            gMediaControlsShowing = r;
+            gMediaControlsAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+// v37：通知/音乐卡“长看（LongLook）展开”状态——iOS17 锁屏内联大封面最权威的进程内 BOOL 信号。
+// 只读 getter，不改返回值；变化时写日志并触发扫描。
+- (BOOL)isPresentingNotificationInLongLook {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gMusicLongLookShowing) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] isPresentingNotificationInLongLook=%d", r]);
+            }
+            gMusicLongLookShowing = r;
+            gMusicLongLookAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+// 长看即将呈现的代理回调（可拿到被展开的 VC 类名，区分音乐/普通通知）
+- (void)notificationStructuredListViewController:(id)listVC isPresentingLongLookForViewController:(id)longLookVC {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            NSString *vcCls = longLookVC ? NSStringFromClass([longLookVC class]) : @"-";
+            writeLog([NSString stringWithFormat:@"[MUSIC-STATE] willPresentLongLook vc=%@", vcCls]);
+            gMusicLongLookShowing = YES;
+            gMusicLongLookAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+// 媒体控制 adjunct 区可见性变化（注意系统方法名拼写是 Visbility，少一个 i，必须严格匹配）
+- (void)adjunctListViewController:(id)adjunctVC updatedNowPlayingVisbility:(BOOL)visible {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if (visible != gMusicAdjunctVisible) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] updatedNowPlayingVisbility=%d", visible]);
+            }
+            gMusicAdjunctVisible = visible;
+            gMusicAdjunctAt = [NSDate timeIntervalSinceReferenceDate];
+            if (visible) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
 %end
 
 %hook NCNotificationStructuredListViewController
-- (void)viewWillLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
-- (void)viewDidLayoutSubviews { %orig; if (prefEnabled()) reapplyTrackedWidgets(); }
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) { reapplyTrackedWidgets(); BTShrinkSchedulePoll(); }
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) { reapplyTrackedWidgets(); BTShrinkSchedulePoll(); }
+}
 %end
 
 // 拖动通知时通知列表自身布局重排（真机日志父链实证 NCNotificationListView 存在）；
@@ -1964,11 +4550,363 @@ static BOOL gDateRestoring = NO;
 %hook NCNotificationListView
 - (void)layoutSubviews {
     %orig;
-    if (prefEnabled()) replayCachedTracks();
+    if (prefEnabled()) { replayCachedTracks(); BTShrinkSchedulePoll(); }
 }
 - (void)didMoveToWindow {
     %orig;
-    if (prefEnabled()) replayCachedTracks();
+    if (prefEnabled()) { replayCachedTracks(); BTShrinkSchedulePoll(); }
+}
+%end
+
+// ===================== v36：音乐 item 数据层确定性信号（借鉴 Designer 逆向） =====================
+// Designer(com.Axs.designer) 真机验证：CSListItemManager addItem: 对 groupingIdentifier==
+// com.apple.MediaRemoteUI 的 item 判定为锁屏音乐卡（其 hidemusicbg 即据此隐藏整个音乐 item）。
+// 这里不隐藏任何东西，只做“音乐身份 + 全屏模态请求”的状态记录，供回缩状态机使用。
+%hook CSListItemManager
+- (void)addItem:(id)item {
+    %orig;
+    @try {
+        if (!prefEnabled() || !item) return;
+        NSString *gid = BTSafeGroupingIdentifier(item);
+        if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
+            gMusicItemPresent = YES;
+            writeLog(@"[MUSIC-ITEM] addItem grouping=com.apple.MediaRemoteUI（锁屏音乐卡已出现）");
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)removeItem:(id)item {
+    %orig;
+    @try {
+        if (!prefEnabled() || !item) return;
+        NSString *gid = BTSafeGroupingIdentifier(item);
+        if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
+            // 音乐 item 移除：不立即清全屏态（可能只是列表刷新），由视图层/模态回调自然超时
+            writeLog(@"[MUSIC-ITEM] removeItem grouping=com.apple.MediaRemoteUI");
+        }
+    } @catch (__unused NSException *e) {}
+}
+// 点音乐封面 → 系统请求把对应 viewController 以模态（全屏）方式展示。
+// 这是“封面放大进入全屏专辑封面”最精确的系统回调，比视图几何/远程场景扫描可靠。
+- (void)item:(id)item requestsModalPresentationOfViewController:(id)vc animated:(BOOL)animated completion:(id)completion {
+    %orig;
+    @try {
+        if (!prefEnabled()) return;
+        NSString *gid = BTSafeGroupingIdentifier(item);
+        BOOL isMusic = [gid isEqualToString:@"com.apple.MediaRemoteUI"];
+        // 即使 gid 取不到，也记录模态 VC 类名供诊断（CSFullscreenNotificationViewController 等）
+        NSString *vcCls = vc ? NSStringFromClass([vc class]) : @"-";
+        if (isMusic || [vcCls containsString:@"FullscreenNotification"] ||
+            [vcCls containsString:@"MediaControls"] || [vcCls containsString:@"NowPlaying"]) {
+            gMusicModalRequestAt = [NSDate timeIntervalSinceReferenceDate];
+            gMusicModalArmed = YES;
+            gFullscreenLostAt = 0;
+            gMusicItemPresent = YES;
+            writeLog([NSString stringWithFormat:
+                @"[MUSIC-MODAL] requestsModal vc=%@ gid=%@ animated=%d → 全屏回缩", vcCls, gid ?: @"-", animated]);
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)setNowPlayingItem:(id)item {
+    %orig;
+    @try {
+        if (!prefEnabled()) return;
+        gMusicNowPlayingAt = [NSDate timeIntervalSinceReferenceDate];
+        if (item) {
+            gMusicItemPresent = YES;
+            NSString *gid = BTSafeGroupingIdentifier(item);
+            writeLog([NSString stringWithFormat:@"[MUSIC-ITEM] setNowPlayingItem gid=%@", gid ?: @"-"]);
+        }
+    } @catch (__unused NSException *e) {}
+}
+// v37：音乐 item 是否正在呈现“补充内容”（展开的大封面/长看）。只读 getter，变化写日志。
+- (BOOL)isPresentingSupplementaryContent {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gMusicSupplementaryShowing) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] isPresentingSupplementaryContent=%d", r]);
+            }
+            gMusicSupplementaryShowing = r;
+            gMusicSupplementaryAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+// v37：用户开始点按/长按音乐 item（点封面展开的最前置交互信号）。仅音乐 item 记录并触发扫描。
+- (void)significantUserInteractionBeganForItem:(id)item {
+    %orig;
+    @try {
+        if (!prefEnabled() || !item) return;
+        NSString *gid = BTSafeGroupingIdentifier(item);
+        if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
+            gMusicInteractionAt = [NSDate timeIntervalSinceReferenceDate];
+            writeLog(@"[MUSIC-STATE] interactionBegan=music（用户点按音乐卡，等待展开）");
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)significantUserInteractionEndedForItem:(id)item {
+    %orig;
+    @try {
+        if (!prefEnabled() || !item) return;
+        NSString *gid = BTSafeGroupingIdentifier(item);
+        if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
+            writeLog(@"[MUSIC-STATE] interactionEnded=music");
+        }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// ===================== v37：远程音乐内容宿主 / 媒体控件布局 观测 hook =====================
+// CSActivityItemViewController 是音乐“远程场景内容”的宿主（内部持有 ACUISActivityHostViewController，
+// 即 _UIScenePresentationView 远程图层来源）。presentationMode/contentVisible 反映大封面展开状态。
+// 全部只读观测，绝不改系统返回值/参数。
+%hook CSActivityItemViewController
+- (void)setPresentationMode:(NSUInteger)mode {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if ((NSInteger)mode != gMusicActivityMode) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] CSActivityItem presentationMode=%lu", (unsigned long)mode]);
+            }
+            gMusicActivityMode = (NSInteger)mode;
+            gMusicActivityModeAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)setContentVisible:(BOOL)visible {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            writeLog([NSString stringWithFormat:@"[MUSIC-STATE] CSActivityItem contentVisible=%d", visible]);
+            if (visible) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// CSMediaControlsViewController 持有 MRUCoverSheetViewController，布局切换回调与首选高度
+// 能反映“紧凑控件 ↔ 大封面”的布局变化。仅记录枚举/高度，供真机校准，不直接触发回缩。
+%hook CSMediaControlsViewController
+- (void)coverSheetViewController:(id)coverSheetVC willChangeToLayout:(long long)layout animations:(id)animations completion:(id)completion {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if (layout != gMusicMediaLayout) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] CSMediaControls willChangeToLayout=%lld", layout]);
+            }
+            gMusicMediaLayout = layout;
+            gMusicMediaLayoutAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (double)_preferredMediaRemoteHeight {
+    double r = %orig;
+    @try {
+        if (prefEnabled()) {
+            static double sLastPrefH = -1.0;
+            if (fabs(r - sLastPrefH) > 4.0) {
+                sLastPrefH = r;
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] _preferredMediaRemoteHeight=%.1f", r]);
+                BTShrinkSchedulePoll();
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+%end
+
+// ===================== v39：MRU 媒体框架 + 上层 CoverSheet 确定性状态 hook =====================
+// 全部只读观测 / %orig 透传，绝不改系统返回值与参数。这些 hook 即使类在当前 iOS 版本不存在，
+// Logos %hook 也只会在运行时找不到类而不注册（配合下方运行时类存在性保护），不会崩溃。
+// 为稳妥，统一用“类存在才 hook”的运行时 method_setImplementation 方式注册，避免 Logos 对缺失类的行为差异。
+
+// 说明：这些类在 iOS17.0 真机均存在（私有头已核对）；Logos %hook 对运行时缺失的类会安全跳过。
+// 全部用 %orig 透传，不改变系统行为。
+
+// —— MRUNowPlayingViewController：layout / showArtworkView / 点封面回调 ——
+%hook MRUNowPlayingViewController
+- (void)setLayout:(long long)layout {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if (gMRUCompactLayout == LLONG_MIN) gMRUCompactLayout = layout;
+            if (layout != gMRUNowPlayingLayout) {
+                writeLog([NSString stringWithFormat:@"[MRU-EVENT] NowPlaying.setLayout=%lld (compactBase=%lld)",
+                          layout, gMRUCompactLayout]);
+            }
+            gMRUNowPlayingLayout = layout;
+            gMRUNowPlayingLayoutAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)setShowArtworkView:(BOOL)show {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if (show != gMRUShowArtwork) {
+                writeLog([NSString stringWithFormat:@"[MRU-EVENT] setShowArtworkView=%d", show]);
+            }
+            gMRUShowArtwork = show;
+            gMRUShowArtworkAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+// 点封面缩略图：系统进入/退出大封面的最直接用户动作
+- (void)didSelectArtworkView:(id)artworkView {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            gMRUArtworkTapAt = [NSDate timeIntervalSinceReferenceDate];
+            writeLog(@"[MRU-EVENT] didSelectArtworkView（点按封面，等待 layout/showArtwork 变化）");
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// —— MRUCoverSheetViewController：锁屏媒体容器 layout ——
+%hook MRUCoverSheetViewController
+- (void)setLayout:(long long)layout {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            if (gMRUCoverCompactLayout == LLONG_MIN) gMRUCoverCompactLayout = layout;
+            if (layout != gMRUCoverLayout) {
+                writeLog([NSString stringWithFormat:@"[MRU-EVENT] CoverSheet.setLayout=%lld (compactBase=%lld)",
+                          layout, gMRUCoverCompactLayout]);
+            }
+            gMRUCoverLayout = layout;
+            gMRUCoverLayoutAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// —— MRUNowPlayingViewControllerDelegate：展开内容模式切换 / applyLayout ——
+// 该协议由 CSMediaControlsViewController 等实现，hook 其实现类的对应方法更稳；
+// 这里直接 hook CSMediaControlsViewController 上的代理方法（若存在）。
+%hook CSMediaControlsViewController
+- (void)nowPlayingViewController:(id)vc applyLayout:(long long)layout {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            writeLog([NSString stringWithFormat:@"[MRU-EVENT] applyLayout=%lld", layout]);
+            gMRUNowPlayingLayout = layout;
+            gMRUNowPlayingLayoutAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)didTransitionToExpandedContentMode:(BOOL)expanded {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            writeLog([NSString stringWithFormat:@"[MRU-EVENT] didTransitionToExpandedContentMode=%d", expanded]);
+            gMRUExpandedContent = expanded;
+            gMRUExpandedContentAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// —— CSMainPageContentViewController：上层实际媒体宿主（v37 只 hook 了 CombinedList，可能 hook 错类）——
+%hook CSMainPageContentViewController
+- (BOOL)isPresentingNotificationInLongLook {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gMainPageLongLook) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] MainPage.isPresentingNotificationInLongLook=%d", r]);
+            }
+            gMainPageLongLook = r;
+            gMainPageLongLookAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+- (BOOL)isShowingMediaControls {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gMainPageMediaShowing) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] MainPage.isShowingMediaControls=%d", r]);
+            }
+            gMainPageMediaShowing = r;
+            gMainPageMediaAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+%end
+
+// —— CSCoverSheetViewController：模态/内联远程内容（大封面远程场景）——
+%hook CSCoverSheetViewController
+- (BOOL)_isPresentingModalRemoteContent {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gModalRemoteContent) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] _isPresentingModalRemoteContent=%d", r]);
+            }
+            gModalRemoteContent = r;
+            gModalRemoteAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+- (BOOL)isInlineRemoteContentVisible {
+    BOOL r = %orig;
+    @try {
+        if (prefEnabled()) {
+            if (r != gInlineRemoteVisible) {
+                writeLog([NSString stringWithFormat:@"[MUSIC-STATE] isInlineRemoteContentVisible=%d", r]);
+            }
+            gInlineRemoteVisible = r;
+            gInlineRemoteAt = [NSDate timeIntervalSinceReferenceDate];
+            if (r) BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+    return r;
+}
+%end
+
+// —— CSRemoteContentInlineManager：内联远程内容 present/remove（最直接的展开/收起回调）——
+%hook CSRemoteContentInlineManager
+- (void)presentInlineRemoteContent:(id)content animatePresentation:(BOOL)animate {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            NSString *cls = content ? NSStringFromClass([content class]) : @"-";
+            writeLog([NSString stringWithFormat:@"[MUSIC-STATE] presentInlineRemoteContent cls=%@ animate=%d", cls, animate]);
+            gInlineRemoteVisible = YES;
+            gInlineRemoteAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)removeInlineRemoteContentWithAnimatedDismissal:(BOOL)animated {
+    %orig;
+    @try {
+        if (prefEnabled()) {
+            writeLog([NSString stringWithFormat:@"[MUSIC-STATE] removeInlineRemoteContent animated=%d", animated]);
+            gInlineRemoteVisible = NO;
+            gInlineRemoteAt = [NSDate timeIntervalSinceReferenceDate];
+            BTShrinkSchedulePoll();
+        }
+    } @catch (__unused NSException *e) {}
 }
 %end
 
@@ -1994,12 +4932,30 @@ static int ltAcquireSingletonLock(void) {
 }
 
 %ctor {
+    // 注入铁证：ctor 一进来就用 Foundation 独立写标记文件（不依赖日志句柄/单例锁）。
+    // 面板“查看诊断日志”读它判断 dylib 是否真的被 SpringBoard 加载。
+    @try {
+        NSString *ctorPath = @"/var/mobile/LockTime.ctor";
+        NSString *selfPath = @"(unknown)";
+        Dl_info info;
+        // 取本 dylib 内一个静态函数的地址，dladdr 即可返回该镜像的实际加载路径
+        // （不能用 &ctor：%ctor 是 Logos 关键字，源码层无此 C 符号）。
+        if (dladdr((void *)&BTFindBuiltinFont, &info) && info.dli_fname) {
+            selfPath = [NSString stringWithUTF8String:info.dli_fname];
+        }
+        NSString *mark = [NSString stringWithFormat:
+            @"time=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
+        [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod("/var/mobile/LockTime.ctor", 0666);
+    } @catch (__unused NSException *e) {}
+
     int ltLockState = ltAcquireSingletonLock();
     if (ltLockState == -2) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime 已加载（iOS17 nathanlr rootless）");
+    writeLog(@"LockTime 已加载（时间1/时间2 合并版，iOS17 nathanlr rootless）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),

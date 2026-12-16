@@ -1,0 +1,25 @@
+#!/bin/sh
+# LockTime postrm 维护脚本
+# 卸载(remove) / 清除配置(purge)后清理本插件写入 /var/mobile 的运行时残留，保证重装如同首次安装、无残留；
+# 升级(upgrade / failed-upgrade 等其它阶段)不执行清理。
+# 仅删除本插件自己的固定路径，不使用通配符、不拼接外部变量，绝不触碰用户或其它插件的文件。
+
+case "$1" in
+    remove|purge)
+        # 1) 偏好配置 plist
+        rm -f /var/mobile/Library/Preferences/com.xiaoyu.locktime.plist
+
+        # 2) 单例锁 / 注入标记 / 运行日志 / 安装日志（时间1/时间2 合并版固定路径）
+        rm -f /var/mobile/Library/LockTime.singleton.lock
+        rm -f /var/mobile/LockTime.ctor
+        rm -f /var/mobile/LockTime.log
+        rm -f /var/mobile/LockTime.artwork.log
+        rm -f /var/mobile/LockTime.install.log
+
+        # 3) 用户导入的自定义字体目录；清空后再仅在插件目录为空时移除该空目录
+        rm -rf /var/mobile/LockTime/Fonts
+        rmdir /var/mobile/LockTime 2>/dev/null || true
+        ;;
+esac
+
+exit 0

@@ -8,7 +8,9 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = LockTime
 LockTime_FILES = $(wildcard Hooks/*.xm Sources/*.m)
-LockTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources
+LockTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources \
+                  -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+                  -Wno-unused-parameter -Wno-unused-value
 LockTime_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore
 # NathanLR + ElleKit 进程内只有 libellekit，没有独立 CydiaSubstrate.framework，
 # 也不保证导出 MSHookMessageEx。改用 Logos internal generator：

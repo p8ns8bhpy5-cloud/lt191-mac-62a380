@@ -27,6 +27,8 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>时间1</string>
+			<key>footerText</key>
+			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -129,6 +131,106 @@
 			<integer>1</integer>
 			<key>label</key>
 			<string>选择分钟字体</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>时间2 · 大时间拉长（与时间1互锁）</string>
+			<key>footerText</key>
+			<string>启用时间2会自动关闭时间1，反之亦然；两个都关闭则恢复系统原生时间。通知/音乐出现时的挤压回缩已默认开启，无需设置。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>key</key>
+			<string>Time2Enabled</string>
+			<key>label</key>
+			<string>启用时间2</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTHeight</string>
+			<key>label</key>
+			<string>高度 HGHT（100-500）</string>
+			<key>default</key>
+			<string>450</string>
+			<key>placeholder</key>
+			<string>450</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTWidth</string>
+			<key>label</key>
+			<string>宽度 wdth（60-100）</string>
+			<key>default</key>
+			<string>100</string>
+			<key>placeholder</key>
+			<string>100</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTWeight</string>
+			<key>label</key>
+			<string>粗细 wght（1-1000）</string>
+			<key>default</key>
+			<string>400</string>
+			<key>placeholder</key>
+			<string>400</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTFontSize</string>
+			<key>label</key>
+			<string>字号（pt）</string>
+			<key>default</key>
+			<string>100</string>
+			<key>placeholder</key>
+			<string>100</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTTopY</string>
+			<key>label</key>
+			<string>顶部 Y（pt）</string>
+			<key>default</key>
+			<string>118</string>
+			<key>placeholder</key>
+			<string>118</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>key</key>
+			<string>BTColorHex</string>
+			<key>label</key>
+			<string>颜色（十六进制）</string>
+			<key>default</key>
+			<string>FFFFFF</string>
+			<key>placeholder</key>
+			<string>FFFFFF</string>
 		</dict>
 		<dict>
 			<key>cell</key>
