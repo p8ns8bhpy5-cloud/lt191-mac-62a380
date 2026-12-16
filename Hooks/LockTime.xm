@@ -2755,6 +2755,32 @@ static BOOL BTViewHasMusicContext(UIView *v) {
     return NO;
 }
 
+// 155：触摸点是否落在“锁屏音乐卡”上（双向点击唤醒用）。
+// 真机视图树铁证（LockTime(3).log 2106 棵树）：音乐卡 = NCNotificationListCell 内的
+// PLPlatterView → CSActivityItemContentView（远程场景宿主）；普通通知卡走 ShortLookView/LongLookView，
+// 不含 CSActivityItemContentView。故用“音乐专属祖先 + 排除通知 LongLook/ShortLook”双保险，
+// 避免点通知卡时误唤醒时间2动画。
+static BOOL BTViewIsMusicCardTouch(UIView *v) {
+    if (!v) return NO;
+    UIView *p = v;
+    int depth = 0;
+    BOOL musicStrong = NO;
+    while (p && depth < 30) {
+        NSString *cn = NSStringFromClass(p.class) ?: @"";
+        if ([cn containsString:@"ShortLook"] || [cn containsString:@"LongLook"]) return NO; // 通知卡，排除
+        if ([cn containsString:@"CSActivityItemContentView"] ||
+            [cn containsString:@"CSActivityItemViewController"] ||
+            [cn containsString:@"MRU"] || [cn containsString:@"MediaControls"] ||
+            [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+            [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"]) {
+            musicStrong = YES;
+        }
+        p = p.superview;
+        depth++;
+    }
+    return musicStrong;
+}
+
 // 找封面最近的音乐卡片容器（诊断用）。
 static UIView *BTFindMusicCardAncestor(UIView *v) {
     UIView *p = v.superview;
@@ -5498,6 +5524,31 @@ static BOOL gDateRestoring = NO;
         if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
             writeLog(@"[MUSIC-STATE] interactionEnded=music");
         }
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// ===================== 155：音乐卡触摸双向唤醒（修复收起方向无 interactionBegan）=====================
+// 真机 LockTime(3).log 铁证：点“大封面→小封面”收起时，significantUserInteractionBeganForItem:
+// 根本不触发（12:57:44 收起翻转前 2s 无任何 interactionBegan），仅靠它会漏掉收起方向的即时唤醒。
+// PLPlatterView 是音乐卡与通知卡共用的卡片宿主，touchesBegan 在手指落下的最早时刻、双向（展开/收起）
+// 都必触发；用 BTViewIsMusicCardTouch 祖先链严格确认是音乐卡（排除 ShortLook/LongLook 通知卡）。
+// 只做“记录点击时刻 + 重建 60fps 驱动 + 安排 Poll 兜底”，%orig 透传，绝不拦截触摸。
+%hook PLPlatterView
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    %orig;
+    @try {
+        if (!prefEnabled() || gTimeActive != 2) return;
+        UITouch *t = touches.anyObject;
+        UIView *hit = t.view ?: (UIView *)self;
+        if (!BTViewIsMusicCardTouch(hit) && !BTViewIsMusicCardTouch((UIView *)self)) return;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
+        writeLog([NSString stringWithFormat:
+            @"[MUSIC-TOUCH] PLPlatterView touchesBegan 音乐卡（双向触摸唤醒，hit=%@）",
+            NSStringFromClass(hit.class) ?: @"-"]);
+        BTShrinkKickLink();
+        BTShrinkSchedulePoll();
     } @catch (__unused NSException *e) {}
 }
 %end
