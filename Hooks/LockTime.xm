@@ -4149,6 +4149,23 @@ static void BTShrinkKickLink(void) {
         @"[ALT-KICK] 点击重建60fps驱动（旧link=%d，距上次tick %.0fms）", hadLink, staleMs]);
 }
 
+// 155：音乐卡触摸唤醒统一入口（PLPlatterView 精准路径 + UIWindow.sendEvent 底层兜底共用）。
+// 同一物理触摸会先后经过 UIWindow.sendEvent 与 PLPlatterView.touchesBegan，用 100ms 去重，
+// 避免重复重建 displayLink / 刷重复日志。
+static void BTShrinkSchedulePoll(void);   // 前向声明（定义在后面的 Poll 区）
+static NSTimeInterval gMusicTouchKickAt = 0;
+static void BTMusicTouchNotify(NSString *src, UIView *hit) {
+    if (gTimeActive != 2) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (gMusicTouchKickAt > 0.0 && now - gMusicTouchKickAt < 0.10) return;
+    gMusicTouchKickAt = now;
+    gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
+    writeLog([NSString stringWithFormat:
+        @"[MUSIC-TOUCH] %@ 音乐卡触摸唤醒（hit=%@）", src, NSStringFromClass(hit.class) ?: @"-"]);
+    BTShrinkKickLink();
+    BTShrinkSchedulePoll();
+}
+
 // v39：主动枚举进程内 MRU 媒体控制器实例，读取 layout/showArtworkView。
 // 这些 VC 作为子 VC 存在于 SpringBoard（CSMediaControlsViewController 持有 _mediaRemoteViewController），
 // 即使其视图是远程场景黑盒，VC 对象本身仍在本进程，KVC/方法调用可直接读到真实布局状态。
@@ -5530,10 +5547,12 @@ static BOOL gDateRestoring = NO;
 
 // ===================== 155：音乐卡触摸双向唤醒（修复收起方向无 interactionBegan）=====================
 // 真机 LockTime(3).log 铁证：点“大封面→小封面”收起时，significantUserInteractionBeganForItem:
-// 根本不触发（12:57:44 收起翻转前 2s 无任何 interactionBegan），仅靠它会漏掉收起方向的即时唤醒。
-// PLPlatterView 是音乐卡与通知卡共用的卡片宿主，touchesBegan 在手指落下的最早时刻、双向（展开/收起）
-// 都必触发；用 BTViewIsMusicCardTouch 祖先链严格确认是音乐卡（排除 ShortLook/LongLook 通知卡）。
-// 只做“记录点击时刻 + 重建 60fps 驱动 + 安排 Poll 兜底”，%orig 透传，绝不拦截触摸。
+// 根本不触发（12:57:44 收起翻转前 2s 无任何 interactionBegan，连 setPresentationMode 都没有），
+// 仅靠系统交互回调会漏掉收起方向的即时唤醒。这里做双保险：
+//   ① PLPlatterView.touchesBegan：卡片宿主精准路径（通知卡也用 PLPlatterView，故用祖先链严格排除）；
+//   ② UIWindow.sendEvent：所有触摸事件总入口，不依赖 responder chain / 远程场景图层是否冒泡，
+//      在 %orig 后读取已完成 hit-test 的 touch.view，兜底点远程封面收起的场景。
+// 只做“记录点击时刻 + 重建 60fps 驱动 + 安排 Poll 兜底”，全部 %orig 透传，绝不拦截触摸。
 %hook PLPlatterView
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     %orig;
@@ -5542,13 +5561,29 @@ static BOOL gDateRestoring = NO;
         UITouch *t = touches.anyObject;
         UIView *hit = t.view ?: (UIView *)self;
         if (!BTViewIsMusicCardTouch(hit) && !BTViewIsMusicCardTouch((UIView *)self)) return;
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
-        writeLog([NSString stringWithFormat:
-            @"[MUSIC-TOUCH] PLPlatterView touchesBegan 音乐卡（双向触摸唤醒，hit=%@）",
-            NSStringFromClass(hit.class) ?: @"-"]);
-        BTShrinkKickLink();
-        BTShrinkSchedulePoll();
+        BTMusicTouchNotify(@"PLPlatter", hit);
+    } @catch (__unused NSException *e) {}
+}
+%end
+
+// 底层兜底：UIWindow.sendEvent 是触摸事件分发总入口。必须在 %orig 之后读 touch.view——
+// UIKit 在 sendEvent: 内部才完成 hit-test 并设置每个 touch.view，%orig 之前读到的可能为 nil。
+%hook UIWindow
+- (void)sendEvent:(UIEvent *)event {
+    %orig;
+    @try {
+        if (!prefEnabled() || gTimeActive != 2) return;
+        if (event.type != UIEventTypeTouches) return;
+        for (UITouch *t in event.allTouches) {
+            if (t.phase != UITouchPhaseBegan) continue;   // 只在手指落下瞬间判定，移动事件零负担
+            UIView *hit = t.view;
+            if (!hit || !hit.window) continue;
+            NSString *wn = NSStringFromClass(hit.window.class) ?: @"";
+            if (![wn containsString:@"CoverSheet"]) continue;  // 仅锁屏 window（SBCoverSheetWindow）
+            if (!BTViewIsMusicCardTouch(hit)) continue;
+            BTMusicTouchNotify(@"UIWindow", hit);
+            break;
+        }
     } @catch (__unused NSException *e) {}
 }
 %end
