@@ -845,6 +845,11 @@ static NSTimeInterval gMusicActivityModeAt = 0;
 static long long      gMusicMediaLayout = -1;         // CSMediaControlsViewController willChangeToLayout 枚举原值
 static NSTimeInterval gMusicMediaLayoutAt = 0;
 static NSTimeInterval gMusicInteractionAt = 0;       // significantUserInteractionBeganForItem（点按音乐 item）
+// 158：点击封面瞬间的即时切换意图（不等系统 CA 封面动画 frame 到阈值，消除实测 ~500ms 延迟）。
+// gTapIntent: -1=无待确认意图 0=意图收起(时间回大时间) 1=意图展开(时间缩 compact)；gTapIntentAt=设置时刻。
+static NSInteger        gTapIntent = -1;
+static NSTimeInterval  gTapIntentAt = 0;
+static NSTimeInterval  gLastKickAt = 0;              // 158：KickLink 同一物理触摸多入口(UIWindow/PLPlatter/interactionBegan)去重
 static NSTimeInterval gMusicExpandLastLog = 0;
 static NSTimeInterval gMusicStructDumpAt = 0;
 static __weak UIView  *gMusicBigContentView = nil;    // 音乐大内容宿主（远程场景/展开 platter/LongLook）
@@ -2599,6 +2604,23 @@ static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
 //  · 上滑态 y326/360/376 不满足任一锚点 → 不投票，保持上一稳定态（由碰撞分支处理上滑挤压）；
 //  · 连续 3 帧（约 50ms）同向才翻转，仅防单帧抖动，不引入明显滞后；
 //  · 音乐身份丢失（卡片消失/切走）时复位。
+// 158：锁屏是否在前台（锁定/锁屏界面可见）。优先用 lockScreenDidAppear/Disappear 维护的
+// gLockVisible 快速路径；再用 CoverSheet window 可见性兜底（防止个别路径漏发生命周期）。
+// 解锁到桌面时返回 NO——此时锁屏 window 隐藏、卡片随锁屏一起读不到属正常，绝不能据此判“音乐卡消失”。
+static BOOL BTLockScreenActive(void) {
+    if (gLockVisible) return YES;
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            NSString *cn = NSStringFromClass(w.class) ?: @"";
+            if ([cn containsString:@"CoverSheet"] && !w.hidden && w.alpha > 0.01 &&
+                w.bounds.size.height > 100.0) {
+                return YES;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
 static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat screenH, CGFloat screenW,
                                 BOOL musicPresent, NSTimeInterval now, NSString **outSrc,
                                 BOOL notifCoexist, BOOL modalActive) {
@@ -2626,6 +2648,11 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
             //  (b) h/w>0 但尺寸不符（如 64pt 通知堆叠小卡/折叠态）：卡片仍在，不判消失、保持上一稳定态，零回归。
             BOOL cardAbsent = (h <= 0.0 || w <= 0.0);
             if (!cardAbsent) {
+                gMusicMainCardLostAt = 0.0;
+            } else if (!BTLockScreenActive()) {
+                // 158：解锁到桌面/锁屏 window 隐藏期间，卡片随锁屏一起不可见、读不到属正常。
+                // 不启动消失计时、不锁存 gone、保持当前几何态；再锁屏卡片恢复后由恢复块清 lostAt，
+                // 避免“暂停→解锁桌面→再锁屏”时误判 gone，导致时间已回大时间但封面仍是大封面。
                 gMusicMainCardLostAt = 0.0;
             } else if (modalActive) {
                 // 全屏专辑/音乐模态转场期间主卡会被隐藏或移到别的 window（cardH=0），属正常转场而非
@@ -4039,13 +4066,13 @@ static void BTShrinkTick(CADisplayLink *link) {
                                                       gMusicItemPresent, now, &geomSrc, notifCoexist,
                                                       (fsActive || musicModalActive));
         BOOL musicExpanded = musicStateExpanded || musicGeomExpanded;
-        // 157：主卡持续消失（系统杀后台/手动划掉且 removeItem 未到）→ 视图层兜底清音乐身份，
-        // 让 state/geom 判定下一帧一致复位；当帧用下面 wantAlt 的 !gMusicMainCardGone 强制退出 compact。
-        if (gMusicMainCardGone && gMusicItemPresent) {
-            gMusicItemPresent = NO;
+        // 158：视图层 gone 只用于压制 compact（下方 wantAlt 门控）并复位展开态，绝不清 gMusicItemPresent。
+        // 数据身份只由 addItem/removeItem/setNowPlayingItem 权威维护——否则解锁到桌面（锁屏 window 隐藏、
+        // 卡片暂时读不到）一旦误判 gone 清掉身份，再锁屏时音乐项仍在却无法重新 ENTER compact，表现为
+        // “时间已恢复大时间、音乐封面却仍是大封面”的状态不一致。真划掉音乐由 removeItem 权威清身份。
+        if (gMusicMainCardGone) {
             gMusicCoverExpanded = NO;
             gMusicCoverCollapsedAt = 0;
-            writeLog(@"[MUSIC-GONE] 主卡持续消失≥0.6s，视图层兜底清音乐身份并退出 compact");
         }
         // 预计算碰撞几何（仅读取，不应用），用于区分“小封面静止在底部”与“用户上滑卡片侵入时间区”。
         CGFloat preOverlap = 0.0, preNaturalBottom = 0.0, preLabelTop = 0.0;
@@ -4064,6 +4091,20 @@ static void BTShrinkTick(CADisplayLink *link) {
         // 动画中/稳定避让态由 BTAltApply 用 transform+center+alpha 驱动，必须跳过旧链，避免
         // BTApplyTimeLayout 重设 frame 与 transform 冲突；退出动画刚结束(进度归0)则继续走旧链复位。
         BOOL wantAlt = (bigArt || musicExpanded) && !gMusicMainCardGone;
+        // 158：点击瞬间预判覆盖。系统封面 CA 动画缓动慢启动，几何 frame 要 ~500ms 才越过趋势/高度阈值，
+        // 等几何会让时间形变明显滞后（真机实测点击→ENTER 约 508ms）。触摸命中封面/卡片主体时已按当前
+        // compact 目标预判反向，这里在“几何权威目标”确认前直接采用意图，让 BTAltStep 下一帧(~16ms)即启动。
+        if (gTapIntent >= 0) {
+            BOOL geomWant = (bigArt || musicExpanded) && !gMusicMainCardGone;
+            BOOL intentConfirms = (gTapIntent == 1) ? geomWant : !geomWant;
+            if (intentConfirms) {
+                gTapIntent = -1;   // 几何权威目标已翻转到意图方向，交接给几何
+            } else if (now - gTapIntentAt >= 1.5) {
+                gTapIntent = -1;   // 兜底：1.5s 几何仍未确认（误点控件/系统未切换），回归几何权威
+            } else {
+                wantAlt = (gTapIntent == 1);
+            }
+        }
         // [ALT-DECIDE] 限频 0.5s 打印全信号，供真机日志一次定位“通知共存不切换/动画偏差”
         if (now - gAltDecideLastLog > 0.5) {
             gAltDecideLastLog = now;
@@ -4275,6 +4316,10 @@ static void BTShrinkStartAnim(void) {
 static void BTShrinkKickLink(void) {
     if (gTimeActive != 2) return;   // 仅时间2需要每帧形变；时间1/关闭不唤醒
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 158：同一物理触摸会经 UIWindow/PLPlatter/interactionBegan 多个入口，50ms 内的重复 Kick 直接忽略，
+    // 避免无谓 Stop/Start 重建 link 与重复日志；人手连点间隔通常 >100ms，不受影响。
+    if (gLastKickAt > 0.0 && now - gLastKickAt < 0.05) return;
+    gLastKickAt = now;
     // 点击是低频主动事件：无条件重建一个全新 displayLink，确保触摸活跃期以 60fps 回调。
     // 不能只看 gShrinkTickHeartbeat——Poll 兜底 BTShrinkTick(nil) 也会刷新它，会掩盖 link 被系统挂起；
     // 且 Poll 兜底因“刷新心跳→需再等 0.5s 才触发”的反馈环实际仅约 2fps，无法跟手。
@@ -4287,6 +4332,20 @@ static void BTShrinkKickLink(void) {
         @"[ALT-KICK] 点击重建60fps驱动（旧link=%d，距上次tick %.0fms）", hadLink, staleMs]);
 }
 
+// 158：命中视图（或其祖先链）是否为 UIControl（播放/暂停/上一首/下一首/进度条/AirPlay 等）。
+// 点这些控件只改变播放状态、不切换封面大小，不应触发“点击预判”，否则会误缩/误放时间。
+// 注意沿 superview 祖先链向上：按钮是卡片子视图，点按钮时最深 hit 即按钮自身，可准确识别。
+static BOOL BTViewIsControl(UIView *v) {
+    UIView *p = v;
+    int depth = 0;
+    while (p && depth < 24) {
+        if ([p isKindOfClass:[UIControl class]]) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
 // 155：音乐卡触摸唤醒统一入口（PLPlatterView 精准路径 + UIWindow.sendEvent 底层兜底共用）。
 // 同一物理触摸会先后经过 UIWindow.sendEvent 与 PLPlatterView.touchesBegan，用 100ms 去重，
 // 避免重复重建 displayLink / 刷重复日志。
@@ -4295,11 +4354,25 @@ static NSTimeInterval gMusicTouchKickAt = 0;
 static void BTMusicTouchNotify(NSString *src, UIView *hit) {
     if (gTimeActive != 2) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 158：点击意图每次真实触摸都刷新（放在 100ms 去重之前，保证快速连点方向正确）。
+    // 同一物理触摸的 UIWindow/PLPlatter 两入口在同一 runloop 内连续发生、中间无 tick，读到的
+    // gAltTarget 相同，故两次算出的意图一致，不会因重复入口而翻转。
+    BOOL isControl = BTViewIsControl(hit);
+    if (isControl) {
+        // 点播放/进度等控件不切换封面：撤销任何尚未被几何确认的预判，避免误驱动时间动画。
+        gTapIntent = -1;
+    } else {
+        // 以当前时间 compact 目标为基准取反：gAltTarget==1（当前/正在进入 compact）→ 点击应收起(0)；
+        // gAltTarget==0（大时间/正在退出）→ 点击应展开(1)。动画中途 gAltTarget 已是新目标，连点也正确。
+        gTapIntent = (gAltTarget == 1) ? 0 : 1;
+        gTapIntentAt = now;
+    }
     if (gMusicTouchKickAt > 0.0 && now - gMusicTouchKickAt < 0.10) return;
     gMusicTouchKickAt = now;
     gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
     writeLog([NSString stringWithFormat:
-        @"[MUSIC-TOUCH] %@ 音乐卡触摸唤醒（hit=%@）", src, NSStringFromClass(hit.class) ?: @"-"]);
+        @"[MUSIC-TOUCH] %@ 音乐卡触摸唤醒（hit=%@ control=%d intent=%ld target=%ld）",
+        src, NSStringFromClass(hit.class) ?: @"-", isControl, (long)gTapIntent, (long)gAltTarget]);
     BTShrinkKickLink();
     BTShrinkSchedulePoll();
 }
@@ -5112,6 +5185,34 @@ static void stopTimer(void) {
 }
 
 // ===================== 锁屏状态 =====================
+// 158：再锁屏（解锁到桌面后重新锁定）时，lockScreenDidDisappear 已 BTShrinkReset 把时间复位成大时间、
+// 清空卡片缓存并停 link；而音乐卡可能仍是大封面（暂停后未划掉）。这里等锁屏卡片布局稳定后，重置瞬时
+// 几何投票计数、强制立即 Poll 重新发现卡片并重建 60fps link，让几何重新判定并 ENTER compact，
+// 修复“时间已回大时间、封面却仍是大封面”的不一致。不清 gMusicItemPresent / gMusicMainCardGone（身份与
+// 锁存由 addItem/removeItem 与几何恢复块权威维护）。
+static BOOL gReappearKickScheduled = NO;
+static void BTOnLockScreenReappear(void) {
+    if (gReappearKickScheduled) return;
+    gReappearKickScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        gReappearKickScheduled = NO;
+        if (gTimeActive != 2 || !gLockVisible) return;
+        gMusicGeomCandidate = NO;
+        gMusicGeomCandidateFrames = 0;
+        gMusicGeomTrend = 0;
+        gMusicGeomPrevH = 0.0;
+        gMusicGeomStableFrames = 0;
+        gMusicMainCardLostAt = 0.0;
+        gShrinkLastPoll = 0.0;   // 绕过 80ms Poll 节流，下一次 Poll 立即全量扫描
+        BTShrinkKickLink();
+        BTShrinkSchedulePoll();
+        writeLog([NSString stringWithFormat:
+            @"[LOCK-REAPPEAR] 再锁屏重评估：重置几何候选+强制Poll+KickLink（present=%d gone=%d）",
+            gMusicItemPresent, gMusicMainCardGone]);
+    });
+}
+
 static void lockScreenDidAppear(NSString *source) {
     BOOL wasHidden = !gLockVisible;
     gLockVisible = YES;
@@ -5123,6 +5224,8 @@ static void lockScreenDidAppear(NSString *source) {
         hideLockScreenExtras();
         refreshTexts();
         startTimerIfNeeded();
+        // 158：锁屏重新出现（尤其解锁后再锁定）时安排一次延迟重评估，恢复时间与封面的一致状态
+        BTOnLockScreenReappear();
     });
 }
 
