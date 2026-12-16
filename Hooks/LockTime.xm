@@ -3268,7 +3268,8 @@ static void BTAltReset(void) {
         gCompactDateLabel.transform = CGAffineTransformIdentity;
     }
     if (gHourLabel) {
-        gHourLabel.transform = CGAffineTransformIdentity;
+        // 重建标准布局：同时复位 transform 与被 center 平移方案移动过的 center/frame（152）
+        BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
         gHourLabel.alpha = 1.0;
         gHourLabel.hidden = NO;
     }
@@ -3337,17 +3338,21 @@ static void BTAltMeasureGeometry(void) {
     CGFloat labelTop = gBTBaseTopY;
     CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
     if (baseH <= 0.0) baseH = gBTSize * 3.0;
-    gAltGBase = CGPointMake(gHourLabel.center.x, labelTop + pad + baseH / 2.0);
+    // x 用固定水平中心 centerX：形变态 gHourLabel.center 已被平移到时间位置，不能再读（152）
+    gAltGBase = CGPointMake(centerX, labelTop + pad + baseH / 2.0);
 }
 
 // 计算指定轴下 gHourLabel 标准布局（transform=identity）的字形中心
 static CGPoint BTAltStandardG(CGFloat axis) {
     CGFloat pad = gBTSize * 0.04;
-    // 固定标准顶部，不读可能带 transform 的 gHourLabel.frame（与 BTAltMeasureGeometry 同理）
+    // 固定标准顶部与水平中心，不读可能带 transform/被平移的 gHourLabel.frame/center（152）
     CGFloat labelTop = gBTBaseTopY;
+    CGFloat containerW = gBTContainerW > 0.0 ? gBTContainerW
+                                            : (gContainer ? gContainer.bounds.size.width : [UIScreen mainScreen].bounds.size.width);
+    CGFloat cx = gBTCenterX * containerW;
     CGFloat h = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : BTMeasureAxisGlyphH(axis);
     if (h <= 0.0) h = gBTSize * 3.0;
-    return CGPointMake(gHourLabel.center.x, labelTop + pad + h / 2.0);
+    return CGPointMake(cx, labelTop + pad + h / 2.0);
 }
 
 // 启动一次朝向 toTarget(0=恢复时间2 / 1=缩到 compact 横排) 的可中断动画。
@@ -3444,14 +3449,15 @@ static void BTAltApply(CGFloat t) {
     CGPoint Gtarget = CGPointMake(gAltFromG.x + (gAltToG.x - gAltFromG.x) * e,
                                   gAltFromG.y + (gAltToG.y - gAltFromG.y) * e);
 
-    // ⑤ 围绕 C2 缩放 s 后，用 translation 把当前字形中心 Gcur 精确送到 Gtarget：
-    //    变换后点 = C2 + s*(Gcur-C2) + t  =>  t = Gtarget - C2 - s*(Gcur-C2)
-    CGFloat tx = Gtarget.x - C2.x - s * (Gcur.x - C2.x);
-    CGFloat ty = Gtarget.y - C2.y - s * (Gcur.y - C2.y);
-    CGAffineTransform tf = CGAffineTransformConcat(
-        CGAffineTransformMakeTranslation(tx, ty),
-        CGAffineTransformMakeScale(s, s));
-    gHourLabel.transform = tf;
+    // ⑤ 定位（152 修复）：平移交给 view.center（layer.position，语义确定），transform 只做纯等比缩放，
+    //    彻底避开 CGAffineTransformConcat(平移,缩放) 在真机上“平移被缩放因子二次缩放”的顺序坑
+    //    （151 真机截图反推：实际平移≈期望平移×s，时间停在封面中央 y≈252 而非顶部 y=72）。
+    //    默认 anchorPoint=(0.5,0.5)，缩放围绕 center；缩放后字形中心 = Cnew + s*(Gcur-C2)，
+    //    令其等于 Gtarget => Cnew = Gtarget - s*(Gcur-C2)。
+    CGFloat cxNew = Gtarget.x - s * (Gcur.x - C2.x);
+    CGFloat cyNew = Gtarget.y - s * (Gcur.y - C2.y);
+    gHourLabel.transform = CGAffineTransformMakeScale(s, s);
+    gHourLabel.center = CGPointMake(cxNew, cyNew);
     gHourLabel.alpha = 1.0;
     gHourLabel.hidden = NO;
     // 记录当前视觉呈现态，供中途反向 capture
@@ -3503,10 +3509,14 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
                 // 稳定 compact 态：日期完全显示
                 gCompactDateLabel.alpha = 1.0;
                 gCompactDateLabel.hidden = NO;
+                CGAffineTransform etf = gHourLabel.transform;
                 writeLog([NSString stringWithFormat:
-                    @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排 timeG=%@ dateG=%@ δ=%.2f sEnd=%.3f",
+                    @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排 timeG=%@ dateG=%@ δ=%.2f sEnd=%.3f "
+                     "hourCenter=%@ hourFrame=%@ tf=(a=%.3f,d=%.3f,tx=%.2f,ty=%.2f)",
                     NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gCompactDateLabel.center),
-                    gAltG1DeltaY, gAltSEnd]);
+                    gAltG1DeltaY, gAltSEnd,
+                    NSStringFromCGPoint(gHourLabel.center), NSStringFromCGRect(gHourLabel.frame),
+                    etf.a, etf.d, etf.tx, etf.ty]);
             } else {
                 // 退出终点严格落到标准 baseAxis 布局：重建干净 frame 并把 transform 归零，
                 // 杜绝末帧残留 translation（GBase 已修正为标准中心，此处双保险），旧链接管零跳变。
