@@ -860,6 +860,25 @@ static NSInteger      gNotifNormalCount = 0;          // 诊断：普通通知�
 static NSTimeInterval gNotifCoexistAt = 0;
 static NSTimeInterval gAltDecideLastLog = 0;          // [ALT-DECIDE] 限频诊断日志时间戳
 
+// ===== 162：封面触摸零延迟预判 + compact 字重匹配 =====
+// 远程场景黑盒下 SpringBoard 看不到封面图视图，系统动画顺序是“封面图先放大显示 → 外层 PLPlatterView
+// 卡片高度后移动（跨进程布局同步，真机滞后约 455ms）→ 几何状态机确认 → 时间才缩小”。纯等 cardH 必然滞后。
+// 162 用触摸坐标在手指落下瞬间判定是否点在“封面图区域”（唯一可区分封面/按钮的信号），命中即预判启动
+// 时间动画（0ms），随后由真实 cardH 几何权威确认/接管；点暂停/切歌/进度/空白坐标不在封面区，绝不预判。
+static CGRect        gLastCardRect = CGRectZero;       // tick 每帧缓存的主卡 window 坐标矩形（触摸瞬间读）
+static __weak UIWindow *gLastCardWin = nil;            // 主卡所在 window（坐标系统一校验，防多 window 错位）
+static NSTimeInterval gLastCardRectAt = 0;
+static BOOL           gTapCoverIntent = NO;             // 本次触摸命中封面区域、已武装预判
+static NSInteger      gTapCoverDir = 0;                 // 预判方向：+1=预期展开(ENTER) / -1=预期收起(EXIT)
+static NSTimeInterval gTapCoverAt = 0;                   // 预判武装时刻
+static CGFloat        gTapCoverX = -1, gTapCoverY = -1; // 最近一次封面区触摸坐标（诊断）
+static CGFloat        gTapBaseH = 0.0;                  // 触摸瞬间锁定的卡片高度（撤销判定基准，不受慢启动刷新影响）
+static NSTimeInterval gTapCoverLogAt = 0;              // 触摸坐标日志限频
+// compact 横排小时间字重：axs66 wght 轴在 ENTER 时从 gBTWeight 插值到与设置项日期一致的目标值，EXIT 插值回。
+static CGFloat        gAltCompactWeight = 0.0;         // compact 终态目标 wght（0=尚未计算，用 gBTWeight）
+static CGFloat        gAltWeightCur = 0.0;              // 当前帧实际应用的 wght（0=用 gBTWeight）
+static CGFloat        gAltFromWeight = 0.0;             // 本次动画起点 wght（中途反向 capture）
+
 // ===== v39：MRU 媒体框架进程内确定性状态（根治 v37/v38 几何误判）=====
 // 真机截图（21:56）证实：大封面是悬浮在控制条上方的远程场景图层，控制条 PLPlatterView 在
 // 大/小封面两种态下都是 ~300x137@bottom587，几何完全相同——所以 bottom/top/高度都无法区分。
@@ -2043,7 +2062,9 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
     CGFloat containerW = gBTContainerW > 0.0 ? gBTContainerW : gContainer.bounds.size.width;
     if (containerW <= 0.0) containerW = [UIScreen mainScreen].bounds.size.width;
 
-    UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
+    // 162：compact 形变动画期间用 gAltWeightCur 插值字重（匹配日期），其余时刻用用户设置的 gBTWeight。
+    CGFloat applyWeight = (gAltWeightCur > 0.0) ? gAltWeightCur : gBTWeight;
+    UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, applyWeight);
     if (!vf) vf = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
     gBTLastAppliedAxis = axis;   // 记录当前真实渲染轴，供大封面形变动画取无缝起点
     gHourLabel.font = vf;   // 保留，供诊断日志读取 fontName/lineHeight
@@ -2739,6 +2760,21 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
     BOOL voteExpand = finalExpand || trendExpand;
     BOOL voteCompact = finalCompact || trendCompact;
     BOOL trendVote = trendExpand || trendCompact;
+
+    // 162：触摸交互窗口内的“累计位移”快速确认（适配系统 CA 慢启动 + 跨进程布局延迟）。
+    // 旧 trend 要求单帧 dh≥0.5 且累计离开稳定区 7pt（h≤160/h≥144），真机 dt≈455ms 才翻转；
+    // 慢启动早期单帧 dh 很小、trend 反复清零。这里在触摸后 1.2s 窗口内，改用相对稳定基准 gMusicGeomBaseH
+    // 的累计位移：高度持续单向移动 ≥3.5pt 且最近帧不反向即投票，cardH 刚动就确认（约 100~180ms）。
+    // 点暂停/切歌/进度/空白时 cardH 恒定（真机稳定段波动 ≤2pt），累计位移到不了 3.5pt，绝不误触。
+    BOOL inTapWindow162 = (gMusicInteractionAt > 0.0 && now - gMusicInteractionAt < 1.2);
+    BOOL fastExpand = NO, fastCompact = NO;
+    if (inTapWindow162 && gMusicGeomBaseH > 0.0) {
+        CGFloat accumH = h - gMusicGeomBaseH;   // 负=高度减小=展开；正=高度增大=收起
+        if (accumH <= -3.5 && gMusicGeomTrend <= 0) fastExpand = YES;
+        else if (accumH >= 3.5 && gMusicGeomTrend >= 0) fastCompact = YES;
+    }
+    if (fastExpand) { voteExpand = YES; trendVote = YES; }
+    if (fastCompact) { voteCompact = YES; trendVote = YES; }
 
     if (voteExpand || voteCompact) {
         BOOL candidate = voteExpand;
@@ -3527,6 +3563,12 @@ static void BTAltReset(void) {
     gAltCurAxis = 0.0;
     gAltCurS = 1.0;
     gAltFromDateAlpha = 0.0;
+    gAltWeightCur = 0.0;          // 162：复位字重覆盖，回归 gBTWeight
+    gAltCompactWeight = 0.0;
+    gTapCoverIntent = NO;         // 162：清掉未完成的封面预判
+    gTapCoverDir = 0;
+    gTapCoverAt = 0.0;
+    gTapBaseH = 0.0;
     if (gAltTimeLabel) {
         gAltTimeLabel.hidden = YES;
         gAltTimeLabel.alpha = 0.0;
@@ -3585,6 +3627,23 @@ static void BTAltMeasureGeometry(void) {
         CGFloat dateSize = (df && df.pointSize > 0.0) ? df.pointSize : gDateS;
         CGFloat weekSize = (wf && wf.pointSize > 0.0) ? wf.pointSize : gWeekS;
         gAltDateSize = dateSize;
+
+        // 162：compact 小时间字重匹配设置项日期。读日期字体的 UIFontWeightTrait（-1~1，SF 标准：
+        // Regular=0 / Medium=0.23 / Semibold=0.3 / Bold=0.4），线性映射到 axs66 wght 轴（400=Regular，
+        // 500=Medium，600=Semibold，700=Bold）。compact 时间经 transform 等比缩到与日期同视觉字号，
+        // 缩放不改变字重相对比例，故同档位 wght 视觉粗细一致。自定义字体 trait 异常时回退 600(Semibold)。
+        CGFloat sfW = 0.0;
+        if (df) {
+            UIFontDescriptor *dd = df.fontDescriptor;
+            NSDictionary *traits = [dd objectForKey:UIFontDescriptorTraitsAttribute];
+            NSNumber *wt = traits[UIFontWeightTrait];
+            if (wt) sfW = wt.doubleValue;
+        }
+        CGFloat axsW = 400.0 + sfW * 750.0;
+        if (axsW < 400.0) axsW = 400.0;
+        if (axsW > 760.0) axsW = 760.0;
+        if (sfW == 0.0 && !df) axsW = 600.0;   // 读不到字体时的保守默认（Semibold，贴近 iOS27 小时间）
+        gAltCompactWeight = axsW;
 
         // 文本宽度：日期右对齐 label 的 frame 宽即文本宽（sizeToFit 后准确，center 平移不改 width）；
         // 星期 placeCentered 的 frame 宽=整行，必须用字体测量文本宽。
@@ -3646,10 +3705,12 @@ static void BTAltMeasureGeometry(void) {
             CGFloat pad0 = gBTSize * 0.04;
             CGFloat baseH0 = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : gBTSize * 3.0;
             gAltGBase = CGPointMake(centerX, gBTBaseTopY + pad0 + baseH0 / 2.0);
+            gAltCompactWeight = 600.0;   // 162：兜底内置日期用 Semibold，小时间同档
             return;
         }
         gCompactDateLabel.text = BTCompactDateString();
         gCompactDateLabel.textColor = gBTColor ?: [UIColor whiteColor];
+        gAltCompactWeight = 600.0;       // 162：兜底内置日期用 Semibold，小时间同档
         CGFloat wT0 = BTAltTextWidth(gAltTimeLabel.font, gAltTimeLabel.text);
         CGFloat wD0 = BTAltTextWidth(gCompactDateLabel.font, gCompactDateLabel.text);
         if (wT0 <= 1.0) wT0 = kBTCompactTimeSize * 2.6;
@@ -3722,6 +3783,8 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     gAltFromAxis = fromAxis;
     gAltFromS = fromS;
     gAltFromG = fromG;
+    // 162：capture 当前字重（动画中途反向时从当前插值字重平滑继续）；稳定态 gAltWeightCur=0 即 gBTWeight
+    gAltFromWeight = (gAltWeightCur > 0.0) ? gAltWeightCur : gBTWeight;
 
     // 153：capture 日期/星期当前视觉 center（动画中途反向时从当前位置平滑继续，不跳变）；
     // 正常路径驱动真实 label 滑动，兜底路径才用内置日期 alpha。
@@ -3789,6 +3852,10 @@ static void BTAltApply(CGFloat t) {
     CGFloat axis = gAltFromAxis + (gAltToAxis - gAltFromAxis) * e;
     if (axis < 100.0) axis = 100.0;
     if (axis > 500.0) axis = 500.0;
+    // 162：字重随动画进度插值——ENTER 时从 gBTWeight 加粗到 gAltCompactWeight（匹配日期），
+    // EXIT 时从 compact 粗体回到 gBTWeight。BTApplyTimeLayout 内部读取 gAltWeightCur 重建字体。
+    CGFloat toWeight = (gAltTarget == 1) ? (gAltCompactWeight > 0.0 ? gAltCompactWeight : 600.0) : gBTWeight;
+    gAltWeightCur = gAltFromWeight + (toWeight - gAltFromWeight) * e;
     BTApplyTimeLayout(axis, gBTBaseTopY);
     gAltCurAxis = axis;
 
@@ -3879,6 +3946,8 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
         if (t >= 1.0) {
             gAltAnimating = NO;
             if (gAltTarget == 1) {
+                // 162：ENTER 终态保持 compact 目标字重（稳定态不重建字体，这里显式落到终值防末帧插值误差）
+                gAltWeightCur = (gAltCompactWeight > 0.0) ? gAltCompactWeight : 600.0;
                 if (gAltUseRealDate) {
                     // 双保险：日期/星期精确落到横排目标位（末帧 BTAltApply 已设，这里防 refreshTexts 等重置）
                     if (gDateLabel) gDateLabel.center = gAltDateTo;
@@ -3888,10 +3957,10 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
                     CGAffineTransform etf = gHourLabel.transform;
                     writeLog([NSString stringWithFormat:
                         @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排(设置项日期) timeG=%@ dateTo=%@ weekTo=%@ "
-                         "dateSize=%.1f sEnd=%.3f hourCenter=%@ tf=(a=%.3f,d=%.3f)",
+                         "dateSize=%.1f sEnd=%.3f hourCenter=%@ tf=(a=%.3f,d=%.3f) wght=%.0f",
                         NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gAltDateTo),
                         NSStringFromCGPoint(gAltWeekTo), gAltDateSize, gAltSEnd,
-                        NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d]);
+                        NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d, gAltWeightCur]);
                 } else {
                     // 兜底：内置日期完全显示
                     gCompactDateLabel.alpha = 1.0;
@@ -3899,13 +3968,14 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
                     CGAffineTransform etf = gHourLabel.transform;
                     writeLog([NSString stringWithFormat:
                         @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排(内置兜底) timeG=%@ dateG=%@ sEnd=%.3f "
-                         "hourCenter=%@ tf=(a=%.3f,d=%.3f)",
+                         "hourCenter=%@ tf=(a=%.3f,d=%.3f) wght=%.0f",
                         NSStringFromCGPoint(gAltG1), NSStringFromCGPoint(gCompactDateLabel.center),
-                        gAltSEnd, NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d]);
+                        gAltSEnd, NSStringFromCGPoint(gHourLabel.center), etf.a, etf.d, gAltWeightCur]);
                 }
             } else {
                 // 退出终点严格落到标准 baseAxis 布局：重建干净 frame 并把 transform 归零，
                 // 杜绝末帧残留 translation（GBase 已修正为标准中心，此处双保险），旧链接管零跳变。
+                gAltWeightCur = 0.0;   // 162：退出 compact，字重回归用户设置 gBTWeight
                 BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
                 gHourLabel.transform = CGAffineTransformIdentity;
                 gHourLabel.alpha = 1.0;
@@ -3964,6 +4034,10 @@ static void BTShrinkTick(CADisplayLink *link) {
                 cardW = r.size.width;
                 cardH = r.size.height;
                 hasCard = YES;
+                // 162：缓存主卡 window 坐标矩形，供触摸瞬间做封面区域坐标判定（60fps 持续刷新，误差≤16ms）
+                gLastCardRect = r;
+                gLastCardWin = win;
+                gLastCardRectAt = now;
             }
         }
         // v38：屏幕高（window 坐标），用于把“底部锚定”阈值做成比例，适配不同机型
@@ -4088,13 +4162,50 @@ static void BTShrinkTick(CADisplayLink *link) {
         // 动画中/稳定避让态由 BTAltApply 用 transform+center+alpha 驱动，必须跳过旧链，避免
         // BTApplyTimeLayout 重设 frame 与 transform 冲突；退出动画刚结束(进度归0)则继续走旧链复位。
         BOOL wantAlt = (bigArt || musicExpanded) && !gMusicMainCardGone;
-        // 161：移除 158 的 gTapIntent 触摸预判覆盖，恢复 156 真机验证无误触的语义——
-        // 触摸只唤醒 link/刷新交互窗口，wantAlt 完全由上面的真实卡片几何(musicGeomExpanded，含 157 趋势提前)
-        // 与系统状态(musicStateExpanded)权威决定。iOS17 音乐卡是远程场景黑盒，点封面/暂停/切歌/空白在
-        // SpringBoard 侧 hit 恒为 _UISceneLayerHostContainerView、无法用视图类区分；158“触摸即预判”会把
-        // 点按钮/空白误判成封面切换（LockTime(7).log：137 次触摸中 93 次卡片高度零变化却启动了时间动画），
-        // 且意图在动画中途被重复入口/瞬时信号反向覆盖，造成“缩一点又回弹”。点按钮 cardH 恒定→几何不翻转
-        // →wantAlt 不变→时间不动；点封面 cardH 167↔137 真实形变→几何防抖确认后才切换，二者天然区分。
+        // 162：封面区域触摸预判（零延迟）。与 158 无条件预判的本质区别：只有坐标落在精确校准的封面图区域
+        // （BTTouchInCoverArea）才武装 gTapCoverIntent，点暂停/切歌/进度/空白坐标不在封面区，绝不预判。
+        // 预判方向由当前 gAltTarget 反推（target=0 点小封面→预期展开 wantAlt=1；target=1 点大封面→预期收起=0）。
+        // 几何状态机随后用真实 cardH 形变权威确认（上方 fastExpand/fastCompact 已把确认提前到累计 3.5pt）；
+        // 若 0.5s 内卡片高度相对触摸基准无任何 ≥2pt 形变（坐标误判/系统未切换），撤销预判，wantAlt 回归几何权威，
+        // 此时动画尚在 ease-out 最早期、位移极小，回退近乎无感，杜绝 159“缩一点又回弹”。
+        if (gTapCoverIntent) {
+            // 几何确认只看真实卡片高度状态是否已朝预期方向翻转（不能带 gAltTarget 条件：预判启动动画后
+            // gAltTarget 会立刻被 BTAltStep 改成预期值，反而使收起方向的确认条件恒假）。
+            BOOL geomConfirmed = (gTapCoverDir > 0) ? musicGeomExpanded : (!musicGeomExpanded);
+            // 用触摸瞬间锁定的 gTapBaseH 判定卡片是否真的开始形变（不能用 gMusicGeomBaseH：慢启动早期
+            // dh<0.6 连续 4 帧会把它刷新成动画中的值，导致“无位移”误判）。
+            BOOL noGeomMove = (gTapBaseH > 0.0 && fabs(cardH - gTapBaseH) < 2.0);
+            if (geomConfirmed) {
+                gTapCoverIntent = NO;   // 真实几何已确认，预判完成使命
+            } else {
+                // 几何已朝“相反方向”翻转（坐标区域判错但系统确实切换了）：立即放弃预判，交几何权威接管，
+                // 避免预判强制 wantAlt 与真实方向对抗造成抖动。
+                BOOL geomOpposite = (gTapCoverDir > 0) ? (!musicGeomExpanded && cardH > 150.0)
+                                                        : (musicGeomExpanded && cardH <= 150.0);
+                if (geomOpposite) {
+                    gTapCoverIntent = NO;
+                    gTapCoverDir = 0;
+                    writeLog(@"[ALT-TAP] 封面预判方向与真实几何相反→放弃预判，几何接管");
+                } else if (now - gTapCoverAt > 0.5) {
+                    // 超时仍未确认：若卡片确实没动（误触），撤销；若卡片在动但阈值未到，再给 0.3s 宽限
+                    if (noGeomMove) {
+                        gTapCoverIntent = NO;
+                        gTapCoverDir = 0;
+                        writeLog(@"[ALT-TAP] 封面预判超时且卡片无位移→撤销（坐标误判，平滑回退）");
+                    } else if (now - gTapCoverAt > 0.8) {
+                        gTapCoverIntent = NO;
+                        gTapCoverDir = 0;
+                    }
+                }
+            }
+            if (gTapCoverIntent) {
+                if (gTapCoverDir > 0) wantAlt = YES;
+                else if (gTapCoverDir < 0) wantAlt = NO;
+            }
+        }
+        // 161 历史注释（保留）：触摸只唤醒 link/刷新交互窗口，wantAlt 由真实卡片几何权威决定；
+        // 162 在“精确封面坐标门控”下重新引入预判以消除跨进程布局延迟，几何仍是最终权威与撤销兜底。
+
         // [ALT-DECIDE] 限频 0.5s 打印全信号，供真机日志一次定位“通知共存不切换/动画偏差”
         if (now - gAltDecideLastLog > 0.5) {
             gAltDecideLastLog = now;
@@ -4108,11 +4219,14 @@ static void BTShrinkTick(CADisplayLink *link) {
             writeLog([NSString stringWithFormat:
                 @"[ALT-DECIDE] bigArt=%d state=%d(%@) geom=%d(%@) coexist=%d(cells=%ld normal=%ld) "
                  "cardT=%.0f cardH=%.0f cardW=%.0f preOv=%.0f wantAlt=%d target=%ld anim=%d "
-                 "gArt=%@/%@ bigContent=%@/%@",
+                 "tapIntent=%d(dir=%ld,%.0fms) wght=%.0f gArt=%@/%@ bigContent=%@/%@",
                 bigArt, musicStateExpanded, musicExpandSrc.length ? musicExpandSrc : @"-",
                 musicGeomExpanded, geomSrc.length ? geomSrc : @"-",
                 notifCoexist, (long)gNotifCellTotal, (long)gNotifNormalCount,
                 cardTop, cardH, cardW, preOverlap, wantAlt, (long)gAltTarget, gAltAnimating,
+                gTapCoverIntent, (long)gTapCoverDir,
+                gTapCoverIntent ? (now - gTapCoverAt) * 1000.0 : 0.0,
+                (gAltWeightCur > 0.0 ? gAltWeightCur : gBTWeight),
                 artCls, artSize, bcCls, bcSize]);
         }
         // compact 稳定态兜底：日期总开关关闭时系统日期容器可能被系统重建，每 0.5s 幂等补隐藏一次
@@ -4277,6 +4391,8 @@ static void BTShrinkTick(CADisplayLink *link) {
         gShrinkAxis = gBTBaseAxis;
         gShrinkTargetAxis = gBTBaseAxis;
         gShrinkLastAppliedAxis = -1.0;
+        gAltWeightCur = 0.0;
+        gTapCoverIntent = NO;
         BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
     }
 }
@@ -4333,15 +4449,93 @@ static void BTShrinkKickLink(void) {
 // 时间切换只由 BTMusicGeomExpanded 读到的真实卡片高度形变权威决定（见 tick wantAlt 注释）。
 static void BTShrinkSchedulePoll(void);   // 前向声明（定义在后面的 Poll 区）
 static NSTimeInterval gMusicTouchKickAt = 0;
-static void BTMusicTouchNotify(NSString *src, UIView *hit) {
+
+// 162：判断触摸点（window 坐标）是否落在“封面图可点区域”。
+// 真机校准（iPhone13 逻辑 320×693，截图 960×2079@3x）：
+//  · 小封面态 PLPlatterView 300×167@(10,420)，左侧缩略图实测 57×57@(25,445)（相对卡片 (15,25)）；
+//    判定区取相对卡片 x[+10,+90]、y[+12,+94]（覆盖缩略图并留触摸容差），严格排除右侧歌名/艺术家
+//    （x>+90）与底部进度条/播放按钮（y>+94）。
+//  · 大封面态 PLPlatterView 300×137@(10,450)，封面大图在控制条上方溢出，实测 240×240@(40,192)，
+//    即相对卡片 x[+30,+270]、y[-258,-18]；判定区取 x[+24,+276]、y[-266,-10]，控制条卡片本体不判。
+// 形态由当前 gAltTarget 决定（0=大时间=小封面卡；1=compact=大封面卡），并用缓存 cardH 双保险。
+// 返回 YES 时 outDir=+1 表示预期展开(ENTER 缩时间)，-1 表示预期收起(EXIT 恢复大时间)。
+static BOOL BTTouchInCoverArea(CGFloat x, CGFloat y, NSInteger *outDir, NSString **outKind) {
+    if (outDir) *outDir = 0;
+    if (outKind) *outKind = @"-";
+    CGRect r = gLastCardRect;
+    if (r.size.width < 100.0 || r.size.height < 80.0) return NO;   // 卡片 rect 尚未缓存/异常
+    CGFloat cl = CGRectGetMinX(r), ct = CGRectGetMinY(r);
+    CGFloat cw = r.size.width, ch = r.size.height;
+    BOOL bigShape = (ch <= 150.0);   // 大封面卡 h≈137/144；小封面卡 h≈160/167
+    // 以 gAltTarget 为主、cardH 为辅：target=1 一定是大封面态；target=0 一定是小封面态。
+    BOOL big = (gAltTarget == 1) || (bigShape && gAltTarget == 0 && ch < 150.0);
+    if (big) {
+        // 大封面：上方溢出的正方形大图（控制条卡片本体 y>=ct 不判，避开按钮/进度/歌词）
+        CGFloat x0 = cl + cw * 0.08, x1 = cl + cw * 0.92;
+        CGFloat y0 = ct - 266.0, y1 = ct - 10.0;
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+            if (outDir) *outDir = -1;   // 点大图 → 收起 → 时间恢复
+            if (outKind) *outKind = @"bigArt";
+            return YES;
+        }
+    } else {
+        // 小封面：左侧缩略图方块（相对卡片左上的固定比例区，适配通知共存上移）
+        CGFloat x0 = cl + 10.0, x1 = cl + 92.0;
+        CGFloat y0 = ct + 12.0, y1 = ct + 96.0;
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+            if (outDir) *outDir = +1;   // 点缩略图 → 展开 → 时间缩小
+            if (outKind) *outKind = @"smallArt";
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void BTMusicTouchNotify(NSString *src, UIView *hit, UITouch *touch) {
     if (gTimeActive != 2) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (gMusicTouchKickAt > 0.0 && now - gMusicTouchKickAt < 0.10) return;
     gMusicTouchKickAt = now;
     gMusicInteractionAt = now;   // 与 interactionBegan 共用点击窗口/诊断时钟
+
+    // 162：封面区域坐标判定（零延迟预判）。坐标统一换算到“主卡缓存 window”坐标系（与 gLastCardRect 一致）；
+    // 若触摸 hit 所在 window 与主卡 window 不同（远程场景可能落在独立 window），用 convertPoint 跨 window 转换。
+    CGPoint loc = CGPointZero;
+    UIWindow *touchWin = hit.window;
+    if (touch && touchWin) {
+        loc = [touch locationInView:touchWin];
+        if (gLastCardWin && gLastCardWin != touchWin) {
+            loc = [touchWin convertPoint:loc toView:gLastCardWin];
+        }
+    }
+    NSString *coverKind = @"-";
+    NSInteger coverDir = 0;
+    BOOL inCover = (loc.x >= 0.0 && loc.y >= 0.0) && BTTouchInCoverArea(loc.x, loc.y, &coverDir, &coverKind);
+
+    // 诊断：每次音乐卡触摸都记录坐标/卡片矩形/是否命中封面区（162 校准用，限频 0.1s 已由去重保证）
+    CGRect cr = gLastCardRect;
     writeLog([NSString stringWithFormat:
-        @"[MUSIC-TOUCH] %@ 音乐卡触摸唤醒（hit=%@ target=%ld）",
-        src, NSStringFromClass(hit.class) ?: @"-", (long)gAltTarget]);
+        @"[MUSIC-TOUCH] %@ hit=%@ target=%ld loc=(%.0f,%.0f) card={%.0f,%.0f,%.0f,%.0f} cover=%d(%@ dir=%ld)",
+        src, NSStringFromClass(hit.class) ?: @"-", (long)gAltTarget,
+        loc.x, loc.y, cr.origin.x, cr.origin.y, cr.size.width, cr.size.height,
+        inCover, coverKind, (long)coverDir]);
+
+    // 命中封面区域：武装预判，下一帧 tick 立即按方向启动时间动画（0ms，不等 cardH）。
+    // 几何状态机随后用真实 cardH 形变权威确认；若 0.5s 内卡片无任何形变（坐标误判/系统未切换），
+    // tick 会平滑撤销预判。点按钮/进度/空白坐标不在封面区，inCover=NO，绝不武装（根治 158 误触）。
+    if (inCover) {
+        gTapCoverIntent = YES;
+        gTapCoverDir = coverDir;
+        gTapCoverAt = now;
+        gTapCoverX = loc.x;
+        gTapCoverY = loc.y;
+        gTapBaseH = (gLastCardRect.size.height > 0.0) ? gLastCardRect.size.height : 0.0;
+    } else {
+        // 非封面区触摸：清掉可能残留的预判（点按钮不应继续之前的预判）
+        gTapCoverIntent = NO;
+        gTapCoverDir = 0;
+    }
+
     BTShrinkKickLink();
     BTShrinkSchedulePoll();
 }
@@ -5794,7 +5988,7 @@ static BOOL gDateRestoring = NO;
         UITouch *t = touches.anyObject;
         UIView *hit = t.view ?: (UIView *)self;
         if (!BTViewIsMusicCardTouch(hit) && !BTViewIsMusicCardTouch((UIView *)self)) return;
-        BTMusicTouchNotify(@"PLPlatter", hit);
+        BTMusicTouchNotify(@"PLPlatter", hit, t);
     } @catch (__unused NSException *e) {}
 }
 %end
@@ -5817,7 +6011,7 @@ static BOOL gDateRestoring = NO;
             // 157：强音乐祖先链命中即唤醒，不再用“window 类名必须含 CoverSheet”硬门控——大封面远程场景
             // 可能落在独立命名 window/图层，旧门控会把收起点击直接过滤掉（LockTime(4).log 收起零触摸）。
             if (BTViewIsMusicCardTouch(hit)) {
-                BTMusicTouchNotify(lockWin ? @"UIWindow" : @"UIWindow*", hit);
+                BTMusicTouchNotify(lockWin ? @"UIWindow" : @"UIWindow*", hit, t);
                 break;
             }
             // 157 诊断：锁屏 window 上疑似音乐/远程封面的触摸但祖先链未命中（远程场景黑盒），限频记录，
