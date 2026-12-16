@@ -794,7 +794,8 @@ static CGFloat        gAltFromAxis = 0.0, gAltToAxis = 0.0;
 static CGPoint        gAltFromG, gAltToG;
 static CGFloat        gAltFromS = 1.0, gAltToS = 1.0;
 // 静态几何（每次启动动画时按当前文本/配置重算一次）
-static CGPoint        gAltG1;               // 时间1目标字形中心（=隐藏标尺 center）
+static CGPoint        gAltG1;               // 时间1目标字形中心（=隐藏标尺 ink 中心）
+static CGFloat        gAltG1DeltaY = 0.0;   // 标尺 ink 中心相对 frame center 的垂直补偿 δ
 static CGPoint        gAltGBase;            // 完整 baseAxis 拉长态字形中心（退出动画终点）
 static CGFloat        gAltSEnd = 0.2;       // 终点等比缩放（时间1字宽 / axis100 字宽）
 static CGFloat        gAltW100 = 0.0;       // axis=100 时时间2字形宽度（HGHT 不影响宽度，≈baseAxis 宽）
@@ -829,6 +830,13 @@ static __weak UIView  *gMusicBigContentView = nil;    // 音乐大内容宿主�
 static CGFloat        gMusicBigContentW = 0.0;
 static CGFloat        gMusicBigContentH = 0.0;
 static NSTimeInterval gMusicBigContentAt = 0;
+// 通知+音乐共存检测（真机 LockTime.log 07:04 铁证）：共存时音乐卡被系统整体上移到 top≈315/345，
+// v39 绝对 top 锚点失效，需改用卡片高度二态；由 Poll 低频扫描更新，tick 读取。
+static BOOL           gNotifCoexist = NO;             // 最近 Poll：音乐卡与其他通知共存
+static NSInteger      gNotifCellTotal = 0;            // 诊断：可见 NCNotificationListCell 数
+static NSInteger      gNotifNormalCount = 0;          // 诊断：普通通知内容视图数（ShortLook/LongLook）
+static NSTimeInterval gNotifCoexistAt = 0;
+static NSTimeInterval gAltDecideLastLog = 0;          // [ALT-DECIDE] 限频诊断日志时间戳
 
 // ===== v39：MRU 媒体框架进程内确定性状态（根治 v37/v38 几何误判）=====
 // 真机截图（21:56）证实：大封面是悬浮在控制条上方的远程场景图层，控制条 PLPlatterView 在
@@ -2109,6 +2117,39 @@ static BOOL BTShrinkScanView(UIView *view, UIWindow *win, CGFloat *outTop, NSStr
     return hit;
 }
 
+// 统计锁屏 window 内可见的通知 cell 总数与“普通通知内容视图”数（NCNotificationShortLookView/
+// LongLookView）。音乐播放器 cell 走 NCNotificationListSupplementaryHostingView+PLPlatterView+
+// CSActivityItemContentView，不含 ShortLook/LongLook（真机 LockTime.log 07:04 视图树铁证），
+// 故在已确认音乐 item 存在时，normal>=1（或 cell 总数>=2）即“通知+音乐共存”。
+// 共存时系统把音乐卡整体上移（真机 top 315/345，与用户上滑区重叠），v39 绝对 top 锚点失效，
+// 需改用卡片自身高度二态；纯音乐仍走 top 锚点，用户上滑不投票，零回归。
+static void BTCountNotificationCoexist(UIWindow *win, NSInteger *outTotal, NSInteger *outNormal) {
+    if (outTotal) *outTotal = 0;
+    if (outNormal) *outNormal = 0;
+    if (!win) return;
+    NSInteger total = 0, normal = 0;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v) continue;
+        @autoreleasepool {
+            NSString *cn = NSStringFromClass(v.class) ?: @"";
+            if (!v.hidden && v.alpha > 0.05 && v.window) {
+                CGRect r = [v convertRect:v.bounds toView:win];
+                BOOL onScreen = (r.size.width > 120.0 && r.size.height > 40.0 &&
+                                 CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < win.bounds.size.height);
+                if (onScreen && [cn containsString:@"NCNotificationListCell"]) total++;
+                if (onScreen && ([cn containsString:@"NCNotificationShortLookView"] ||
+                                  [cn containsString:@"NCNotificationLongLookView"])) normal++;
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    if (outTotal) *outTotal = total;
+    if (outNormal) *outNormal = normal;
+}
+
 // v36：全屏模态扫描（CSFullscreenNotificationView / CSModalView 体系）。
 // 真机证据：点锁屏音乐封面进入全屏专辑封面时，CoverSheet 呈现 CSFullscreenNotificationView（CSModalView 子类），
 // 其 frame 相对 SBCoverSheetWindow 为 top=0、高≈屏高；旧版碰撞扫描曾据此把时间压到 100。
@@ -2479,7 +2520,8 @@ static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
 //  · 连续 3 帧（约 50ms）同向才翻转，仅防单帧抖动，不引入明显滞后；
 //  · 音乐身份丢失（卡片消失/切走）时复位。
 static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat screenH, CGFloat screenW,
-                                BOOL musicPresent, NSTimeInterval now, NSString **outSrc) {
+                                BOOL musicPresent, NSTimeInterval now, NSString **outSrc,
+                                BOOL notifCoexist) {
     (void)now;
     BOOL isMainCard = (w >= screenW * 0.78 && h >= 110.0 && h <= 185.0 && screenH > 0.0);
     if (!musicPresent || !isMainCard) {
@@ -2492,8 +2534,18 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
         return gMusicGeomExpanded;
     }
 
-    BOOL voteExpand = (h <= 150.0 && top >= screenH * 0.60);
-    BOOL voteCompact = (h >= 154.0 && top <= screenH * 0.64);
+    // 投票：纯音乐沿用 v39 真机验收的“高度+绝对 top 锚点”（大封面 h≤150 且 top≥416；
+    // 小封面 h≥154 且 top≤443），用户上滑 y326/360/376 不满足锚点→不投票走碰撞，零回归。
+    // 通知+音乐共存时音乐卡被系统整体上移（真机 top 315/345，与上滑区重叠），绝对 top 锚点失效；
+    // 但卡片高度二态稳定（大封面 h≈137/144、小封面 h≈160/167，真机视图树铁证），故共存时只用高度判定。
+    BOOL voteExpand, voteCompact;
+    if (notifCoexist) {
+        voteExpand = (h <= 150.0);
+        voteCompact = (h >= 154.0);
+    } else {
+        voteExpand = (h <= 150.0 && top >= screenH * 0.60);
+        voteCompact = (h >= 154.0 && top <= screenH * 0.64);
+    }
 
     if (voteExpand || voteCompact) {
         BOOL candidate = voteExpand;
@@ -3001,9 +3053,15 @@ static CGFloat BTShrinkComputeTargetAxis(CGFloat cardTop, UIWindow *win,
                                           CGFloat *outOverlap, CGFloat *outNaturalBottom, CGFloat *outLabelTop) {
     if (!gHourLabel || !win) return gBTBaseAxis;
 
-    // label 顶部在 window 坐标系（frame.y 恒定 = 用户 topY；每帧转换以兼容系统位移）
-    CGRect labelWin = [gHourLabel convertRect:gHourLabel.bounds toView:win];
-    CGFloat labelTopWin = CGRectGetMinY(labelWin);
+    // label 顶部在 window 坐标系。绝不能用 [gHourLabel convertRect:bounds]：alt 稳定避让态/动画中
+    // gHourLabel.transform 非 identity，convertRect 会返回变换后外接矩形，minY 偏离标准顶部
+    // （真机曾误得 238 vs 标准 118），导致 overlap 误算、旧链错误回缩。标准布局顶部恒为
+    // gBTBaseTopY（相对全屏 gContainer），改用 gContainer 固定点转换，既兼容系统位移又不受自身 transform 影响。
+    CGFloat labelTopWin = gBTBaseTopY;
+    if (gContainer && win) {
+        CGPoint topInWin = [gContainer convertPoint:CGPointMake(0.0, gBTBaseTopY) toView:win];
+        labelTopWin = topInWin.y;
+    }
     // 与 BTApplyTimeLayout 完全一致的固定字形顶内边距
     CGFloat topPad = gBTSize * 0.04;
 
@@ -3059,6 +3117,34 @@ static CGFloat BTAltTextWidth(UIFont *font, NSString *text) {
     CGFloat w = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
     CFRelease(line);
     return w;
+}
+
+// 计算普通 UILabel（时间1标尺：单行、居中、固定 font/frame）文字 ink 中心相对其 frame center
+// 的垂直偏移 δ（UIKit 坐标，y 向下为正）。UILabel 按 font.lineHeight 行盒垂直居中：
+// baseline≈(H-lh)/2+ascender；glyph ink 中心相对 baseline=-(maxY+minY)/2（CT 坐标 y 向上）。
+// 默认系统字体 δ≈0，自定义字体可能达数 pt；用 CTFont 实测 glyph bbox 精确补偿，保证终点与时间1重合。
+static CGFloat BTAltInkCenterDeltaY(UILabel *lab) {
+    if (!lab || !lab.font || lab.text.length == 0) return 0.0;
+    UIFont *font = lab.font;
+    CTFontRef ct = (__bridge CTFontRef)font;
+    NSUInteger len = lab.text.length;
+    if (len == 0 || len > 32) return 0.0;
+    unichar chars[32];
+    CGGlyph glyphs[32];
+    [lab.text getCharacters:chars range:NSMakeRange(0, len)];
+    if (!CTFontGetGlyphsForCharacters(ct, chars, glyphs, len)) return 0.0;
+    CGRect rects[32];
+    CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, glyphs, rects, len);
+    CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < len; i++) {
+        if (rects[i].size.height <= 0.0) continue;
+        minY = MIN(minY, CGRectGetMinY(rects[i]));
+        maxY = MAX(maxY, CGRectGetMaxY(rects[i]));
+    }
+    if (minY == CGFLOAT_MAX) return 0.0;
+    CGFloat lh = font.lineHeight;
+    CGFloat asc = font.ascender;
+    return (-lh / 2.0 + asc) - (maxY + minY) / 2.0;
 }
 
 // 从 prefs 读取时间1样式（时间2避让目标）。时间2不拆分，只取时钟段。
@@ -3125,15 +3211,21 @@ static void BTAltMeasureGeometry(void) {
     gAltTimeLabel.text = gHourLabel.text ?: @"";
 
     CGFloat pad = gBTSize * 0.04;
-    CGFloat labelTop = CGRectGetMinY(gHourLabel.frame);   // frame 顶恒定（labelH 不随轴变）
+    // 标准布局顶部恒定为 gBTBaseTopY（BTApplyTimeLayout 每次都用它）。绝不能读 gHourLabel.frame.minY：
+    // 从“进入稳定避让态”启动退出时 transform 非 identity，UIKit 的 frame 是变换后外接矩形，minY 会偏离
+    // 标准顶部（真机实测偏约 118pt），导致 GBase 算偏、退出末帧残留大平移、旧链接管复位时“往上跳”。
+    CGFloat labelTop = gBTBaseTopY;
 
     // 完整 baseAxis 拉长态字形中心 GBase（退出动画的恢复终点）
     CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
     if (baseH <= 0.0) baseH = gBTSize * 3.0;
     gAltGBase = CGPointMake(gHourLabel.center.x, labelTop + pad + baseH / 2.0);
 
-    // 时间1目标字形中心 G1：隐藏标尺 center（时间1 label 垂直居中，ink 中心≈label center）
-    gAltG1 = gAltTimeLabel.center;
+    // 时间1目标字形中心 G1：隐藏标尺（与时间1 gHourLabel 同 frame/font/对齐）的真实 ink 中心。
+    // 标尺 center 是 frame 几何中心；UILabel 按行盒居中，ink 中心相对 center 有 δ（自定义字体可差数 pt），
+    // 用 CTFont 实测补偿，保证终点 gHourLabel 字形与时间1视觉重合。
+    gAltG1DeltaY = BTAltInkCenterDeltaY(gAltTimeLabel);
+    gAltG1 = CGPointMake(gAltTimeLabel.center.x, gAltTimeLabel.center.y + gAltG1DeltaY);
 
     // 终点等比缩放：HGHT 轴只改高度、不改宽度，故 axis=100 字宽≈当前轴字宽 w100；
     // 令缩放后宽度精确等于时间1字宽 w1，保证终点左右对齐、与时间1重合。
@@ -3150,7 +3242,8 @@ static void BTAltMeasureGeometry(void) {
 // 计算指定轴下 gHourLabel 标准布局（transform=identity）的字形中心
 static CGPoint BTAltStandardG(CGFloat axis) {
     CGFloat pad = gBTSize * 0.04;
-    CGFloat labelTop = CGRectGetMinY(gHourLabel.frame);
+    // 固定标准顶部，不读可能带 transform 的 gHourLabel.frame（与 BTAltMeasureGeometry 同理）
+    CGFloat labelTop = gBTBaseTopY;
     CGFloat h = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : BTMeasureAxisGlyphH(axis);
     if (h <= 0.0) h = gBTSize * 3.0;
     return CGPointMake(gHourLabel.center.x, labelTop + pad + h / 2.0);
@@ -3287,10 +3380,22 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
         if (t >= 1.0) {
             gAltAnimating = NO;
             if (gAltTarget == 1) {
-                writeLog(@"[ALT-SWITCH] ENTER-DONE 已缩到时间1位置");
+                writeLog([NSString stringWithFormat:
+                    @"[ALT-SWITCH] ENTER-DONE 已缩到时间1位置 G1=%@ δ=%.2f sEnd=%.3f",
+                    NSStringFromCGPoint(gAltG1), gAltG1DeltaY, gAltSEnd]);
             } else {
-                writeLog(@"[ALT-SWITCH] EXIT-DONE 已恢复时间2");
-                // 退出动画终点是完整 baseAxis；同步旧回缩链轴状态，避免接管瞬间回跳。
+                // 退出终点严格落到标准 baseAxis 布局：重建干净 frame 并把 transform 归零，
+                // 杜绝末帧残留 translation（GBase 已修正为标准中心，此处双保险），旧链接管零跳变。
+                BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
+                gHourLabel.transform = CGAffineTransformIdentity;
+                gHourLabel.alpha = 1.0;
+                gAltCurAxis = gBTBaseAxis;
+                gAltCurS = 1.0;
+                gAltCurVisualG = gAltGBase;
+                writeLog([NSString stringWithFormat:
+                    @"[ALT-SWITCH] EXIT-DONE 已恢复时间2 GBase=%@",
+                    NSStringFromCGPoint(gAltGBase)]);
+                // 同步旧回缩链轴状态，避免接管瞬间回跳。
                 gShrinkAxis = gBTBaseAxis;
                 gShrinkLastAppliedAxis = gBTBaseAxis;
             }
@@ -3411,11 +3516,13 @@ static void BTShrinkTick(CADisplayLink *link) {
         //  主判定用“高度+top 双条件 + 连续3帧防抖”的几何状态机 BTMusicGeomExpanded；
         //  MRU/上层系统状态（BTMusicStateExpanded）作为权威辅助，任一命中即视为大封面。
         //  小封面静止态（overlap≤30）走 musicCompact 分支明确回 baseAxis=450；上滑侵入时间区(overlap>30)仍走碰撞连续回缩。
+        // 通知+音乐共存门控（Poll 低频扫描更新，1s 新鲜度；musicPresent 双保险，防残留）
+        BOOL notifCoexist = (gMusicItemPresent && gNotifCoexist && now - gNotifCoexistAt < 1.0);
         NSString *musicExpandSrc = nil;
         BOOL musicStateExpanded = BTMusicStateExpanded(now, &musicExpandSrc);
         NSString *geomSrc = nil;
         BOOL musicGeomExpanded = BTMusicGeomExpanded(cardTop, cardH, cardW, screenH, screenW,
-                                                      gMusicItemPresent, now, &geomSrc);
+                                                      gMusicItemPresent, now, &geomSrc, notifCoexist);
         BOOL musicExpanded = musicStateExpanded || musicGeomExpanded;
         // 预计算碰撞几何（仅读取，不应用），用于区分“小封面静止在底部”与“用户上滑卡片侵入时间区”。
         CGFloat preOverlap = 0.0, preNaturalBottom = 0.0, preLabelTop = 0.0;
@@ -3434,6 +3541,26 @@ static void BTShrinkTick(CADisplayLink *link) {
         // 动画中/稳定避让态由 BTAltApply 用 transform+center+alpha 驱动，必须跳过旧链，避免
         // BTApplyTimeLayout 重设 frame 与 transform 冲突；退出动画刚结束(进度归0)则继续走旧链复位。
         BOOL wantAlt = (bigArt || musicExpanded);
+        // [ALT-DECIDE] 限频 0.5s 打印全信号，供真机日志一次定位“通知共存不切换/动画偏差”
+        if (now - gAltDecideLastLog > 0.5) {
+            gAltDecideLastLog = now;
+            NSString *artCls = gArtworkView ? NSStringFromClass(gArtworkView.class) : @"-";
+            NSString *artSize = gArtworkView ? [NSString stringWithFormat:@"%.0fx%.0f",
+                                                gArtworkView.bounds.size.width, gArtworkView.bounds.size.height] : @"-";
+            NSString *bcCls = gMusicBigContentView ? NSStringFromClass(gMusicBigContentView.class) : @"-";
+            NSString *bcSize = gMusicBigContentView ? [NSString stringWithFormat:@"%.0fx%.0f@%.1fs",
+                                                       gMusicBigContentW, gMusicBigContentH,
+                                                       gMusicBigContentAt > 0 ? now - gMusicBigContentAt : -1.0] : @"-";
+            writeLog([NSString stringWithFormat:
+                @"[ALT-DECIDE] bigArt=%d state=%d(%@) geom=%d(%@) coexist=%d(cells=%ld normal=%ld) "
+                 "cardT=%.0f cardH=%.0f cardW=%.0f preOv=%.0f wantAlt=%d target=%ld anim=%d "
+                 "gArt=%@/%@ bigContent=%@/%@",
+                bigArt, musicStateExpanded, musicExpandSrc.length ? musicExpandSrc : @"-",
+                musicGeomExpanded, geomSrc.length ? geomSrc : @"-",
+                notifCoexist, (long)gNotifCellTotal, (long)gNotifNormalCount,
+                cardTop, cardH, cardW, preOverlap, wantAlt, (long)gAltTarget, gAltAnimating,
+                artCls, artSize, bcCls, bcSize]);
+        }
         // 目标为时间1（含稳定避让态）或任一方向动画进行中，都由 BTAlt 单 label 形变驱动并跳过旧链；
         // 退出动画完成(target=0 且 !animating)后才放行旧链复位。
         if (wantAlt || gAltTarget == 1 || gAltAnimating) {
@@ -4009,6 +4136,12 @@ static void BTShrinkPoll(void) {
         // v37：音乐大内容宿主扫描 + 音乐结构专项 dump（仅在已确认音乐 item 存在时，避免无谓遍历）。
         // 大内容宿主供 tick 几何触发；结构 dump 限频 1s，专门补“远程封面宿主看不到”的诊断盲区。
         if (gMusicItemPresent && win) {
+            NSInteger nTotal = 0, nNormal = 0;
+            BTCountNotificationCoexist(win, &nTotal, &nNormal);
+            gNotifCellTotal = nTotal;
+            gNotifNormalCount = nNormal;
+            gNotifCoexist = (nNormal >= 1 || nTotal >= 2);
+            gNotifCoexistAt = now;
             BTScanMusicBigContent(win, now);
             if (now - gMusicStructDumpAt > 1.0) {
                 gMusicStructDumpAt = now;
