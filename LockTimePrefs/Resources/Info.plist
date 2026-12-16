@@ -6,7 +6,7 @@
 	<key>CFBundleIdentifier</key><string>com.xiaoyu.locktime.preferences</string>
 	<key>CFBundleName</key><string>锁屏时间</string>
 	<key>CFBundlePackageType</key><string>BNDL</string>
-	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleShortVersionString</key><string>1.2.0-1</string>
 	<key>CFBundleVersion</key><string>1.0.0</string>
 	<key>NSPrincipalClass</key><string>LockTimePrefsRootListController</string>
 </dict>

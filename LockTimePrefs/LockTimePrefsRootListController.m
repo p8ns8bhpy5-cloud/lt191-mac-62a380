@@ -8,6 +8,8 @@
 //
 
 #import "LockTimePrefsRootListController.h"
+#import "LockTimeTheme.h"
+#import "LockTimeHeaderView.h"
 #import <Preferences/PSSpecifier.h>
 #import <Preferences/PSListController.h>
 #import <objc/runtime.h>
@@ -121,6 +123,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
 @end
 
 @interface LockTimePrefsRootListController () <UIDocumentPickerDelegate>
+@property (nonatomic, strong) LockTimeHeaderView *lt_headerView;
 @end
 
 @implementation LockTimePrefsRootListController
@@ -134,6 +137,174 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         LTTSwizzle(cls, @selector(insertText:), @selector(LTT_insertText:));
         LTTSwizzle(cls, @selector(cut:), @selector(LTT_cut:));
     });
+}
+
+#pragma mark - 品牌头部与主题
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"锁屏时间";
+    self.view.tintColor = LTThemeColor();
+    self.table.tintColor = LTThemeColor();
+    [self lt_installHeader];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self lt_syncHeaderWidth];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self lt_syncHeaderWidth];
+}
+
+- (void)lt_installHeader {
+    if (!self.table) return;
+    CGFloat width = self.table.bounds.size.width;
+    if (width <= 0) width = [UIScreen mainScreen].bounds.size.width;
+    CGFloat height = [LockTimeHeaderView lt_preferredHeight];
+    LockTimeHeaderView *header =
+        [[LockTimeHeaderView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
+    self.lt_headerView = header;
+    self.table.tableHeaderView = header;
+}
+
+- (void)lt_syncHeaderWidth {
+    if (!self.table) return;
+    if (!self.lt_headerView) {
+        [self lt_installHeader];
+        return;
+    }
+    CGFloat width = CGRectGetWidth(self.table.bounds);
+    if (width <= 0) return;
+    BOOL needsAttach = (self.table.tableHeaderView != self.lt_headerView);
+    BOOL widthChanged = fabs(self.lt_headerView.bounds.size.width - width) > 0.5;
+    if (needsAttach || widthChanged) {
+        CGRect frame = self.lt_headerView.frame;
+        frame.size.width = width;
+        frame.size.height = [LockTimeHeaderView lt_preferredHeight];
+        self.lt_headerView.frame = frame;
+        // 重新赋值以让 table 按新宽度重算 header 高度与 contentSize。
+        self.table.tableHeaderView = self.lt_headerView;
+    }
+}
+
+// 每个 cell 即将显示时统一主题：开关着色 + 左侧 SF Symbol 图标。
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([PSListController instancesRespondToSelector:_cmd]) {
+        [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
+    }
+    PSSpecifier *specifier = [self specifierAtIndexPath:indexPath];
+    if (!specifier) return;
+    [self lt_applyThemeToCell:cell specifier:specifier];
+}
+
+- (void)lt_applyThemeToCell:(UITableViewCell *)cell specifier:(PSSpecifier *)specifier {
+    // 开关统一为主题色（UISwitch 可能挂在 accessoryView 或 contentView）。
+    for (UIView *sub in [self lt_allSubviewsOfView:cell]) {
+        if ([sub isKindOfClass:[UISwitch class]]) {
+            ((UISwitch *)sub).onTintColor = LTThemeColor();
+        }
+    }
+
+    // 仅开关行 / 按钮行加左侧图标；文本输入行（PSEditTextCell）布局特殊，保持系统原样避免错位。
+    NSString *cellClass = NSStringFromClass([cell class]);
+    BOOL iconable = [cellClass containsString:@"SwitchCell"] ||
+                    [cellClass containsString:@"ButtonCell"];
+    if (!iconable) {
+        if (cell.imageView.image) cell.imageView.image = nil;
+        return;
+    }
+
+    NSString *symbol = [self lt_symbolNameForSpecifier:specifier];
+    if (symbol.length) {
+        UIImage *image = LTSymbolImage(symbol, 18.0);
+        if (image) {
+            cell.imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            cell.imageView.tintColor = LTThemeColor();
+            cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        }
+    } else if (cell.imageView.image) {
+        cell.imageView.image = nil;
+    }
+}
+
+- (NSArray<UIView *> *)lt_allSubviewsOfView:(UIView *)view {
+    NSMutableArray<UIView *> *result = [NSMutableArray array];
+    for (UIView *sub in view.subviews) {
+        [result addObject:sub];
+        [result addObjectsFromArray:[self lt_allSubviewsOfView:sub]];
+    }
+    return result;
+}
+
+- (NSString *)lt_symbolNameForSpecifier:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length) return [self lt_symbolNameForKey:key];
+
+    // 字体按钮没有 key，按 action 区分。
+    SEL actionSel = specifier->action;
+    NSString *action = actionSel ? NSStringFromSelector(actionSel)
+                                  : [specifier propertyForKey:@"action"];
+    if ([action isKindOfClass:[NSString class]]) {
+        if ([action isEqualToString:@"lt_pickFont:"]) return @"textformat";
+        if ([action isEqualToString:@"lt_importFont:"]) return @"square.and.arrow.down.fill";
+        if ([action isEqualToString:@"lt_refreshFonts:"]) return @"arrow.clockwise";
+    }
+    return nil;
+}
+
+- (NSString *)lt_symbolNameForKey:(NSString *)key {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            // 总开关 / 时间1
+            @"Enable": @"power.circle.fill",
+            @"Time1Enabled": @"clock.fill",
+            @"TimeSplit": @"square.split.2x1.fill",
+            @"TimeXY": @"arrow.up.left.and.arrow.down.right",
+            @"TimeSizeWeight": @"textformat.size",
+            @"TimeColorHex": @"paintpalette.fill",
+            @"TimeFont": @"textformat",
+            // 时间2
+            @"Time2Enabled": @"clock.badge.checkmark.fill",
+            @"BTHeight": @"arrow.up.and.down",
+            @"BTWidth": @"arrow.left.and.right",
+            @"BTWeight": @"bold",
+            @"BTFontSize": @"textformat.size",
+            @"BTTopY": @"arrow.up.to.line",
+            @"BTColorHex": @"paintpalette.fill",
+            // 日期与星期
+            @"DateWeekEnabled": @"calendar",
+            @"DateWeekEnglish": @"globe",
+            @"DateCompact": @"calendar.badge.clock",
+            @"WeekPrefix": @"textformat",
+            @"DateXY": @"arrow.up.left.and.arrow.down.right",
+            @"DateSizeWeight": @"textformat.size",
+            @"DateColorHex": @"paintpalette.fill",
+            @"DateFont": @"textformat",
+            // 农历
+            @"LunarEnabled": @"moon.stars.fill",
+            @"LunarXY": @"arrow.up.left.and.arrow.down.right",
+            @"LunarSizeWeight": @"textformat.size",
+            @"LunarColorHex": @"paintpalette.fill",
+            @"LunarFont": @"textformat",
+            // 自定义文本
+            @"CustomText": @"text.bubble.fill",
+            @"CustomXY": @"arrow.up.left.and.arrow.down.right",
+            @"CustomSizeWeight": @"textformat.size",
+            @"CustomColorHex": @"paintpalette.fill",
+            @"CustomFont": @"textformat",
+            // 功能设置
+            @"WidgetOffset": @"arrow.up.and.down",
+            @"LockXY": @"lock.fill",
+            @"LockScale": @"lock.rotation",
+        };
+    });
+    return map[key];
 }
 
 #pragma mark - 偏好读写
