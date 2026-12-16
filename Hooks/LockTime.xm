@@ -904,6 +904,20 @@ static CGFloat        gMusicGeomLastH = 0.0;
 static NSTimeInterval gMusicGeomLastLog = 0;
 static BOOL           gTickFromPoll = NO;        // 154：本次 tick 是否由 Poll 兜底(nil)驱动，否则为 displayLink 60fps
 
+// 157：presentation 实时几何趋势基准。系统封面大小切换走 CA 动画，动画期间 model layer 的 frame
+// 保持旧值、仅 presentationLayer 渐变，旧代码读 model 要等动画结束(~400ms)才翻转。tick 改读
+// presentation 实时矩形后，用“相对动画前稳定高度的偏离”在动画早期就判定方向，且翻转后不会反向抖动。
+static CGFloat        gMusicGeomBaseH = 0.0;          // 最近稳定态卡片高度（动画前基准）
+static CGFloat        gMusicGeomBaseTop = 0.0;        // 最近稳定态 top
+static CGFloat        gMusicGeomPrevH = 0.0;          // 上一帧高度（稳定检测/帧间趋势）
+static NSInteger      gMusicGeomStableFrames = 0;     // 高度连续稳定帧计数（~4 帧刷新基准）
+static NSInteger      gMusicGeomTrend = 0;            // 157：帧间高度趋势，>0 连续上升帧数，<0 连续下降帧数
+// 157：主卡持续消失宽限。音乐被系统杀后台/手动划掉时 removeItem 可能不触发或被刷新覆盖，
+// 用“主卡几何连续消失 0.6s”兜底清身份并退出 compact，修复时间永久停在小时间。
+static NSTimeInterval gMusicMainCardLostAt = 0.0;     // 主卡首次消失时刻；0=当前在
+static BOOL           gMusicMainCardGone = NO;        // 持续消失超过宽限，强制退出 compact
+static NSTimeInterval gMusicTouchDiagAt = 0.0;       // 157：未命中音乐卡判定的锁屏触摸诊断限频
+
 // 154：距最近一次点按音乐卡(interactionBegan)的毫秒数；未点按返回 -1。用于量化“点击→时间动画启动”延迟。
 static CGFloat BTMSinceInteraction(void) {
     if (gMusicInteractionAt <= 0.0) return -1.0;
@@ -2372,6 +2386,24 @@ static void BTVisualSizeInWindow(UIView *v, UIWindow *win, CGFloat *outW, CGFloa
     if (outH) *outH = MAX(bh, vh);
 }
 
+// 157：读视图在 window 坐标中的“实时视觉矩形”。系统封面大小切换用 CA 动画时，model layer 的
+// frame 在动画期间保持旧值、仅 presentationLayer 每帧渐变，动画结束才提交；旧代码 convertRect:
+// toView: 读 model，几何判定必然等 ~400ms 动画结束。这里优先读 presentationLayer（动画中为当前视觉值），
+// 并在同一 presentation 树内转换到 window 根 layer；无 presentation（静止/未上屏）时回退 model。
+static CGRect BTVisualRectInWindow(UIView *v, UIWindow *win) {
+    if (!v || !win) return CGRectNull;
+    CALayer *pres = v.layer.presentationLayer;
+    if (pres && pres.bounds.size.width > 0.0 && pres.bounds.size.height > 0.0) {
+        CALayer *winRoot = win.layer.presentationLayer ?: win.layer;
+        CGRect r = [pres convertRect:pres.bounds toLayer:winRoot];
+        if (r.size.width > 0.0 && r.size.height > 0.0 &&
+            !CGRectIsInfinite(r) && !CGRectIsNull(r)) {
+            return r;
+        }
+    }
+    return [v convertRect:v.bounds toView:win];
+}
+
 // v37：在锁屏 window 内扫描“音乐大封面/长看”对应的大内容宿主视图。
 // iOS17 封面本身是 _UIScenePresentationView 远程图层（SpringBoard 看不到封面 UIImageView/MRUArtworkView），
 // 但承载它的宿主（CSActivityItemViewController.view / 展开 PLPlatterView / NCNotificationLongLookView）在视图树内，
@@ -2569,37 +2601,127 @@ static BOOL BTMusicStateExpanded(NSTimeInterval now, NSString **outSrc) {
 //  · 音乐身份丢失（卡片消失/切走）时复位。
 static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat screenH, CGFloat screenW,
                                 BOOL musicPresent, NSTimeInterval now, NSString **outSrc,
-                                BOOL notifCoexist) {
+                                BOOL notifCoexist, BOOL modalActive) {
     BOOL isMainCard = (w >= screenW * 0.78 && h >= 110.0 && h <= 185.0 && screenH > 0.0);
     if (!musicPresent || !isMainCard) {
         if (!musicPresent) {
+            // 音乐身份移除（removeItem / setNowPlayingItem:nil）：立即复位几何候选/基准。
+            // 注意 gMusicMainCardGone 必须锁存到“主卡几何真正恢复”或 addItem 才清，不能在这里清——
+            // 否则下一帧残留的 bigArt/state 信号会把 wantAlt 重新拉起、打断 compact 退出动画。
             gMusicGeomExpanded = NO;
             gMusicGeomCandidate = NO;
             gMusicGeomCandidateFrames = 0;
+            gMusicGeomBaseH = 0.0;
+            gMusicGeomBaseTop = 0.0;
+            gMusicGeomPrevH = 0.0;
+            gMusicGeomStableFrames = 0;
+            gMusicGeomTrend = 0;
+            gMusicMainCardLostAt = 0.0;
+            if (gMusicMainCardGone && outSrc) *outSrc = @"gone";
+        } else {
+            // 身份仍在但主卡几何不满足。区分两种情况：
+            //  (a) cardH/cardW=0：卡片视图彻底消失（hasCard=NO，被隐藏/移出 window/释放），可能是系统
+            //      转场空窗（日志中瞬时 cardH=0 很常见），也可能是音乐被系统杀后台/手动划掉且 removeItem
+            //      未触发；宽限 0.6s 后判定真消失，复位 compact，修复“时间永久停在小时间”。
+            //  (b) h/w>0 但尺寸不符（如 64pt 通知堆叠小卡/折叠态）：卡片仍在，不判消失、保持上一稳定态，零回归。
+            BOOL cardAbsent = (h <= 0.0 || w <= 0.0);
+            if (!cardAbsent) {
+                gMusicMainCardLostAt = 0.0;
+            } else if (modalActive) {
+                // 全屏专辑/音乐模态转场期间主卡会被隐藏或移到别的 window（cardH=0），属正常转场而非
+                // 音乐消失：暂停消失计时，避免误退出 compact（模态回缩由旧链 fsActive 接管）。
+                gMusicMainCardLostAt = 0.0;
+            } else if (gMusicMainCardLostAt <= 0.0) {
+                gMusicMainCardLostAt = now;
+            } else if (!gMusicMainCardGone && now - gMusicMainCardLostAt >= 0.6) {
+                gMusicMainCardGone = YES;
+                gMusicGeomExpanded = NO;
+                gMusicGeomCandidate = NO;
+                gMusicGeomCandidateFrames = 0;
+                gMusicGeomBaseH = 0.0;
+                gMusicGeomPrevH = 0.0;
+                gMusicGeomStableFrames = 0;
+                gMusicGeomTrend = 0;
+                if (outSrc) *outSrc = @"gone";
+                writeLog([NSString stringWithFormat:
+                    @"[MUSIC-GONE] 主卡几何持续消失%.1fs（musicPresent=%d）→ 复位 compact 退出小时间",
+                    now - gMusicMainCardLostAt, musicPresent]);
+            }
         }
-        if (outSrc) *outSrc = @"";
+        if (outSrc && !gMusicMainCardGone) *outSrc = @"";
         return gMusicGeomExpanded;
     }
-
-    // 投票：纯音乐沿用 v39 真机验收的“高度+绝对 top 锚点”（大封面 h≤150 且 top≥416；
-    // 小封面 h≥154 且 top≤443），用户上滑 y326/360/376 不满足锚点→不投票走碰撞，零回归。
-    // 通知+音乐共存时音乐卡被系统整体上移（真机 top 315/345，与上滑区重叠），绝对 top 锚点失效；
-    // 但卡片高度二态稳定（大封面 h≈137/144、小封面 h≈160/167，真机视图树铁证），故共存时只用高度判定。
-    BOOL voteExpand, voteCompact;
-    if (notifCoexist) {
-        voteExpand = (h <= 150.0);
-        voteCompact = (h >= 154.0);
-    } else {
-        voteExpand = (h <= 150.0 && top >= screenH * 0.60);
-        voteCompact = (h >= 154.0 && top <= screenH * 0.64);
+    // 主卡几何恢复：仅在“刚从消失态恢复”的那一帧重置趋势（避免旧 h 造成假趋势）。
+    // 绝不能每帧清零 prevH，否则下面的帧间趋势永远无法累积。
+    BOOL justRecovered = (gMusicMainCardGone || gMusicMainCardLostAt > 0.0);
+    gMusicMainCardLostAt = 0.0;
+    gMusicMainCardGone = NO;
+    if (justRecovered) {
+        gMusicGeomTrend = 0;
+        gMusicGeomPrevH = 0.0;
     }
+
+    // 157：presentation 实时值。输入 h/top 已由 tick 改用 BTVisualRectInWindow 读 presentationLayer，
+    // CA 切换动画期间每帧都在变（旧 model 读法要等动画结束 ~400ms 才读到最终值）。
+    CGFloat dh = (gMusicGeomPrevH > 0.0) ? (h - gMusicGeomPrevH) : 0.0;
+    // 帧间高度趋势：连续同向变化 ≥0.5pt/帧 累计（负=高度减小=展开，正=高度增大=收起）。
+    // 用帧间趋势而非“相对固定基准偏离”，翻转后立刻反向也能在 2 帧内响应，不依赖基准刷新时机。
+    if (dh <= -0.5) {
+        gMusicGeomTrend = (gMusicGeomTrend < 0) ? gMusicGeomTrend - 1 : -1;
+    } else if (dh >= 0.5) {
+        gMusicGeomTrend = (gMusicGeomTrend > 0) ? gMusicGeomTrend + 1 : 1;
+    } else {
+        gMusicGeomTrend = 0;
+    }
+    gMusicGeomPrevH = h;
+    // 稳定基准（仅日志诊断）：连续 ~4 帧高度几乎不变则刷新到当前值
+    if (fabs(dh) < 0.6) {
+        gMusicGeomStableFrames++;
+        if (gMusicGeomStableFrames >= 4) {
+            gMusicGeomBaseH = h;
+            gMusicGeomBaseTop = top;
+        }
+    } else {
+        gMusicGeomStableFrames = 0;
+    }
+    if (gMusicGeomBaseH <= 0.0) {
+        gMusicGeomBaseH = h;
+        gMusicGeomBaseTop = top;
+    }
+
+    // 终态严格锚点（v39 真机验收，稳定确认/诊断用）：纯音乐“高度+绝对 top 锚点”（大封面 h≤150 且
+    // top≥416；小封面 h≥154 且 top≤443），用户上滑 y326/360/376 不满足锚点→不投票走碰撞，零回归。
+    // 通知+音乐共存时音乐卡被整体上移（真机 top 315/345），绝对 top 锚点失效；但高度二态稳定
+    // （大封面 h≈137/144、小封面 h≈160/167），故共存时只用高度判定。
+    BOOL finalExpand, finalCompact;
+    if (notifCoexist) {
+        finalExpand = (h <= 150.0);
+        finalCompact = (h >= 154.0);
+    } else {
+        finalExpand = (h <= 150.0 && top >= screenH * 0.60);
+        finalCompact = (h >= 154.0 && top <= screenH * 0.64);
+    }
+    // 157 早期趋势投票：连续 2 帧同向变化且已离开当前稳定高度区（展开 h≤160 / 收起 h≥144，约为二态
+    // 差 30pt 的 23%，动画早期即越过），让时间形变与封面 CA 动画同步启动；旧逻辑等 model 提交 ~400ms。
+    // 上滑只改 top 不改 h（dh≈0，趋势清零）、静止 dh≈0，均不会触发。
+    BOOL trendExpand = NO, trendCompact = NO;
+    if (notifCoexist) {
+        trendExpand = (gMusicGeomTrend <= -2) && (h <= 160.0);
+        trendCompact = (gMusicGeomTrend >= 2) && (h >= 144.0);
+    } else {
+        trendExpand = (gMusicGeomTrend <= -2) && (h <= 160.0) && (top >= screenH * 0.56);
+        trendCompact = (gMusicGeomTrend >= 2) && (h >= 144.0) && (top <= screenH * 0.68);
+    }
+    BOOL voteExpand = finalExpand || trendExpand;
+    BOOL voteCompact = finalCompact || trendCompact;
+    BOOL trendVote = trendExpand || trendCompact;
 
     if (voteExpand || voteCompact) {
         BOOL candidate = voteExpand;
-        // 154：用户主动点按切换后的 1.2s 窗口内，几何二态是确定性的（model frame 在动画首帧即到最终值），
-        // 防抖 3→2 帧（60fps 下约 32ms），让时间动画与封面展开同步启动；非交互窗口（通知上滑/系统自动布局）保持 3 帧防噪声。
+        // 154：用户主动点按切换后的 1.2s 窗口内，几何二态是确定性的，防抖 3→2 帧（60fps 下约 32ms）；
+        // 157：趋势投票本身已由“连续偏离基准 7pt”确认方向，同样 2 帧即可；其余非交互窗口保持 3 帧防噪声。
         BOOL inTapWindow = (gMusicInteractionAt > 0.0 && now - gMusicInteractionAt < 1.2);
-        NSInteger needFrames = inTapWindow ? 2 : 3;
+        NSInteger needFrames = (inTapWindow || trendVote) ? 2 : 3;
         if (candidate == gMusicGeomExpanded) {
             gMusicGeomCandidateFrames = 0;
         } else {
@@ -2609,19 +2731,22 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
             } else {
                 gMusicGeomCandidateFrames++;
             }
-            if (inTapWindow) {
+            if (inTapWindow || trendVote) {
                 writeLog([NSString stringWithFormat:
-                    @"[MUSIC-GEOM] 候选 f=%ld/%ld %@ top=%.0f h=%.0f dt=%.0fms src=%@",
+                    @"[MUSIC-GEOM] 候选 f=%ld/%ld %@ %@ top=%.0f h=%.0f trend=%ld baseH=%.0f dt=%.0fms src=%@",
                     (long)gMusicGeomCandidateFrames, (long)needFrames,
-                    candidate ? @"大封面" : @"小封面", top, h,
+                    candidate ? @"大封面" : @"小封面",
+                    trendVote ? @"趋势" : @"终态",
+                    top, h, (long)gMusicGeomTrend, gMusicGeomBaseH,
                     BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
             }
             if (gMusicGeomCandidateFrames >= needFrames) {
                 gMusicGeomExpanded = candidate;
                 gMusicGeomCandidateFrames = 0;
                 writeLog([NSString stringWithFormat:
-                    @"[MUSIC-GEOM] 翻转 → %@ (top=%.0f h=%.0f w=%.0f screenH=%.0f dt=%.0fms src=%@ tapWin=%d)",
+                    @"[MUSIC-GEOM] 翻转 → %@ (%@ top=%.0f h=%.0f w=%.0f screenH=%.0f dt=%.0fms src=%@ tapWin=%d",
                     candidate ? @"大封面展开→缩100" : @"小封面紧凑→恢复拉长",
+                    trendVote ? @"趋势提前" : @"终态",
                     top, h, w, screenH,
                     BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link", inTapWindow]);
             }
@@ -2631,8 +2756,11 @@ static BOOL BTMusicGeomExpanded(CGFloat top, CGFloat h, CGFloat w, CGFloat scree
     gMusicGeomLastTop = top;
     gMusicGeomLastH = h;
     if (outSrc) {
-        if (gMusicGeomExpanded) *outSrc = voteExpand ? @"geomBig" : @"geomBigHold";
-        else *outSrc = voteCompact ? @"geomSmall" : @"";
+        if (gMusicGeomExpanded) {
+            *outSrc = voteExpand ? (trendExpand ? @"geomBigTrend" : @"geomBig") : @"geomBigHold";
+        } else {
+            *outSrc = voteCompact ? (trendCompact ? @"geomSmallTrend" : @"geomSmall") : @"";
+        }
     }
     return gMusicGeomExpanded;
 }
@@ -3804,7 +3932,8 @@ static void BTShrinkTick(CADisplayLink *link) {
         CGFloat cardW = 0.0;
         CGFloat cardH = 0.0;         // v39：卡片高度（大小封面二态的关键区分量）
         if (card && win && !card.hidden && card.alpha > 0.05 && card.window == win) {
-            CGRect r = [card convertRect:card.bounds toView:win];
+            // 157：读 presentationLayer 实时视觉矩形，CA 封面切换动画期间也能逐帧跟手（旧 model 读法要等动画结束）
+            CGRect r = BTVisualRectInWindow(card, win);
             if (CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < win.bounds.size.height) {
                 cardTop = CGRectGetMinY(r);
                 cardBottom = CGRectGetMaxY(r);
@@ -3907,8 +4036,17 @@ static void BTShrinkTick(CADisplayLink *link) {
         BOOL musicStateExpanded = BTMusicStateExpanded(now, &musicExpandSrc);
         NSString *geomSrc = nil;
         BOOL musicGeomExpanded = BTMusicGeomExpanded(cardTop, cardH, cardW, screenH, screenW,
-                                                      gMusicItemPresent, now, &geomSrc, notifCoexist);
+                                                      gMusicItemPresent, now, &geomSrc, notifCoexist,
+                                                      (fsActive || musicModalActive));
         BOOL musicExpanded = musicStateExpanded || musicGeomExpanded;
+        // 157：主卡持续消失（系统杀后台/手动划掉且 removeItem 未到）→ 视图层兜底清音乐身份，
+        // 让 state/geom 判定下一帧一致复位；当帧用下面 wantAlt 的 !gMusicMainCardGone 强制退出 compact。
+        if (gMusicMainCardGone && gMusicItemPresent) {
+            gMusicItemPresent = NO;
+            gMusicCoverExpanded = NO;
+            gMusicCoverCollapsedAt = 0;
+            writeLog(@"[MUSIC-GONE] 主卡持续消失≥0.6s，视图层兜底清音乐身份并退出 compact");
+        }
         // 预计算碰撞几何（仅读取，不应用），用于区分“小封面静止在底部”与“用户上滑卡片侵入时间区”。
         CGFloat preOverlap = 0.0, preNaturalBottom = 0.0, preLabelTop = 0.0;
         if (hasCard) {
@@ -3925,7 +4063,7 @@ static void BTShrinkTick(CADisplayLink *link) {
         // 仅音乐大封面(bigArt/musicExpanded)触发；全屏模态 fsActive/musicModalActive 仍走下面旧链。
         // 动画中/稳定避让态由 BTAltApply 用 transform+center+alpha 驱动，必须跳过旧链，避免
         // BTApplyTimeLayout 重设 frame 与 transform 冲突；退出动画刚结束(进度归0)则继续走旧链复位。
-        BOOL wantAlt = (bigArt || musicExpanded);
+        BOOL wantAlt = (bigArt || musicExpanded) && !gMusicMainCardGone;
         // [ALT-DECIDE] 限频 0.5s 打印全信号，供真机日志一次定位“通知共存不切换/动画偏差”
         if (now - gAltDecideLastLog > 0.5) {
             gAltDecideLastLog = now;
@@ -5454,6 +5592,9 @@ static BOOL gDateRestoring = NO;
         NSString *gid = BTSafeGroupingIdentifier(item);
         if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
             gMusicItemPresent = YES;
+            // 157：item 重新出现（remove→add 刷新或重新播放），清除消失兜底标记，允许重新进入 compact
+            gMusicMainCardLostAt = 0.0;
+            gMusicMainCardGone = NO;
             writeLog(@"[MUSIC-ITEM] addItem grouping=com.apple.MediaRemoteUI（锁屏音乐卡已出现）");
             BTShrinkSchedulePoll();
         }
@@ -5465,8 +5606,26 @@ static BOOL gDateRestoring = NO;
         if (!prefEnabled() || !item) return;
         NSString *gid = BTSafeGroupingIdentifier(item);
         if ([gid isEqualToString:@"com.apple.MediaRemoteUI"]) {
-            // 音乐 item 移除：不立即清全屏态（可能只是列表刷新），由视图层/模态回调自然超时
-            writeLog(@"[MUSIC-ITEM] removeItem grouping=com.apple.MediaRemoteUI");
+            // 157：音乐 item 真正移除（系统杀后台 / 手动划掉 / 清空播放队列）。必须清身份并复位几何状态机，
+            // 否则 gMusicItemPresent 恒 YES + 主卡 cardH=0 会让 BTMusicGeomExpanded 卡在大封面态，
+            // wantAlt 恒 YES，时间永久停在 compact 小时间（真机 LockTime(4).log 13:24:49 铁证）。
+            // 罕见的 remove→add 列表刷新会由 addItem/setNowPlayingItem 重新置 YES，几何状态机自动恢复。
+            gMusicItemPresent = NO;
+            gMusicCoverExpanded = NO;
+            gMusicCoverCollapsedAt = 0;
+            gMusicGeomExpanded = NO;
+            gMusicGeomCandidate = NO;
+            gMusicGeomCandidateFrames = 0;
+            gMusicGeomBaseH = 0.0;
+            gMusicGeomBaseTop = 0.0;
+            gMusicGeomPrevH = 0.0;
+            gMusicGeomStableFrames = 0;
+            gMusicGeomTrend = 0;
+            gMusicMainCardLostAt = 0.0;
+            gMusicMainCardGone = YES;   // 锁存“已消失”，压制残留 bigArt/state，直到 addItem/几何恢复
+            writeLog(@"[MUSIC-ITEM] removeItem grouping=com.apple.MediaRemoteUI → 清身份并复位 compact");
+            BTShrinkKickLink();   // 唤醒 60fps 驱动，下一帧即执行 compact→大时间退出动画
+            BTShrinkSchedulePoll();
         }
     } @catch (__unused NSException *e) {}
 }
@@ -5499,6 +5658,8 @@ static BOOL gDateRestoring = NO;
         gMusicNowPlayingAt = [NSDate timeIntervalSinceReferenceDate];
         if (item) {
             gMusicItemPresent = YES;
+            gMusicMainCardLostAt = 0.0;   // 157：重新有 nowPlaying item，清除消失兜底
+            gMusicMainCardGone = NO;
             NSString *gid = BTSafeGroupingIdentifier(item);
             writeLog([NSString stringWithFormat:@"[MUSIC-ITEM] setNowPlayingItem gid=%@", gid ?: @"-"]);
         }
@@ -5579,10 +5740,33 @@ static BOOL gDateRestoring = NO;
             UIView *hit = t.view;
             if (!hit || !hit.window) continue;
             NSString *wn = NSStringFromClass(hit.window.class) ?: @"";
-            if (![wn containsString:@"CoverSheet"]) continue;  // 仅锁屏 window（SBCoverSheetWindow）
-            if (!BTViewIsMusicCardTouch(hit)) continue;
-            BTMusicTouchNotify(@"UIWindow", hit);
-            break;
+            BOOL lockWin = ([wn containsString:@"CoverSheet"] || [wn containsString:@"LockScreen"] ||
+                            [wn containsString:@"StatusBar"] || [wn containsString:@"Notification"]);
+            // 157：强音乐祖先链命中即唤醒，不再用“window 类名必须含 CoverSheet”硬门控——大封面远程场景
+            // 可能落在独立命名 window/图层，旧门控会把收起点击直接过滤掉（LockTime(4).log 收起零触摸）。
+            if (BTViewIsMusicCardTouch(hit)) {
+                BTMusicTouchNotify(lockWin ? @"UIWindow" : @"UIWindow*", hit);
+                break;
+            }
+            // 157 诊断：锁屏 window 上疑似音乐/远程封面的触摸但祖先链未命中（远程场景黑盒），限频记录，
+            // 供下次日志一次性定位“收起点击漏捕获”到底是 window 门控还是祖先链失效。
+            if (lockWin) {
+                NSString *hc = NSStringFromClass(hit.class) ?: @"";
+                if ([hc containsString:@"Platter"] || [hc containsString:@"Artwork"] ||
+                    [hc containsString:@"MRU"] || [hc containsString:@"Media"] ||
+                    [hc containsString:@"Remote"] || [hc containsString:@"Scene"] ||
+                    [hc containsString:@"Activity"] || [hc containsString:@"NowPlaying"] ||
+                    [hc containsString:@"Cover"] || [hc containsString:@"HostContainer"] ||
+                    [hc containsString:@"LayerHost"]) {
+                    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+                    if (now - gMusicTouchDiagAt > 0.3) {
+                        gMusicTouchDiagAt = now;
+                        writeLog([NSString stringWithFormat:
+                            @"[MUSIC-TOUCH-DIAG] 锁屏疑似音乐触摸但未命中祖先链 win=%@ hit=%@", wn, hc]);
+                    }
+                }
+            }
+            // 未命中则继续检查事件内后续 began touch；命中时已在上方 break
         }
     } @catch (__unused NSException *e) {}
 }
