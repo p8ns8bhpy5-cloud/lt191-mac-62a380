@@ -655,6 +655,7 @@ static CGFloat BTMaxGlyphHeight(CGFloat size) {
 static UIView   *gContainer   = nil;
 static UILabel  *gHourLabel   = nil;   // 时钟（时间拆分前段）
 static UILabel  *gMinuteLabel = nil;   // 分钟（时间拆分后段）
+static UILabel  *gColonLabel = nil;    // 177：拆分 compact 横排时 HH/mm 之间淡入的冒号（平时隐藏）
 static UILabel  *gDateLabel   = nil;
 static UILabel  *gWeekLabel   = nil;
 // 日期 / 星期布局参数缓存（applyStyles 设置，refreshTexts 文字更新后按右缘重算，修复切换语言错位）
@@ -880,7 +881,7 @@ static CGFloat        gAltFromWeight = 0.0;             // 本次动画起点 wg
 
 // ===== 175：时间1（普通自定义时间）音乐大封面 / 通知遮挡 → compact 横排（独立于时间2 BTAlt，互不影响）=====
 // 时间1 是普通 UILabel（非 axs66 拉长字体），没有 HGHT 轴形变：compact 时只做“平移 + 等比缩放对齐日期字号”，
-// 日期/星期滑动到同一行。拆分时钟/分钟时，compact 期间临时合并为完整 HH:mm（隐藏 gMinuteLabel），退出恢复。
+// 日期/星期滑动到同一行。拆分时钟/分钟时保留 HH/mm 双 label：分钟滑到时钟后、冒号淡入、两者各自等比缩小（177）。
 static BOOL           gTime1Compact = YES;              // 面板开关 Time1Compact（默认开）
 static BOOL           gLTAltTarget = NO;               // 目标态：NO=时间1用户布局，YES=compact 横排
 static BOOL           gLTAltAnimating = NO;
@@ -905,6 +906,18 @@ static CGFloat        gLTDateDeltaY, gLTWeekDeltaY;     // 日期/星期 ink 中
 static CGFloat        gLTDateSize = 18.0;
 static NSInteger      gLTCandidateFrames = 0;           // 遮挡/大封面候选连续帧（3 帧防抖，防卡片滑入瞬间误触发）
 static BOOL           gLTCandidate = NO;
+// 177：拆分模式 compact 双 label 协同（分钟滑到时钟后 + 冒号淡入 + 各自等比缩小）。
+// 时钟复用上面的 gLTTime* 变量；分钟用下面一组同构变量；冒号无用户位，只在横排目标位淡入淡出。
+static CGFloat        gLTMinSize = 18.0;                // 分钟字号（applyStyles 缓存）
+static CGPoint        gLTMinStdCenter;                  // 分钟标准 center（placeCentered 后缓存）
+static CGPoint        gLTMinOrigG;                      // 分钟标准 ink 中心（EXIT 终点）
+static CGPoint        gLTMinCompactG;                   // 分钟 compact 目标 ink 中心
+static CGPoint        gLTMinFromG, gLTMinToG;
+static CGFloat        gLTMinFromS, gLTMinToS, gLTMinCompactS = 1.0, gLTMinCurS = 1.0;
+static CGPoint        gLTMinCurVisualG;                 // 分钟每帧视觉 ink 中心（反向 capture）
+static CGPoint        gLTColonCenter;                  // 冒号 compact 目标 center（y 已按 inkδ 补偿）
+static CGFloat        gLTColonSize = 18.0;              // 冒号字号（=compact 视觉字号）
+static CGFloat        gLTColonFromAlpha = 0.0;          // 冒号本次动画起点 alpha（反向无缝）
 
 // ===== v39：MRU 媒体框架进程内确定性状态（根治 v37/v38 几何误判）=====
 // 真机截图（21:56）证实：大封面是悬浮在控制条上方的远程场景图层，控制条 PLPlatterView 在
@@ -1273,17 +1286,12 @@ static void refreshTexts(void) {
             gHourLabel.hidden = YES;
             if (gMinuteLabel) gMinuteLabel.hidden = YES;
         } else if (gTimeActive == 1 && gTimeSplit) {
-            // 时间1 拆分：时钟 / 分钟两个独立标签，中间不显示冒号（普通 UILabel 原生绘制，不同步 btText）
-            if (gLTAltTarget || gLTAltAnimating) {
-                // 175：compact 横排期间临时合并为完整 HH:mm，隐藏分钟 label（退出由 LTAltStep/Reset 恢复）
-                gHourLabel.hidden = NO;
-                gHourLabel.text = ltTimeString();
-                if (gMinuteLabel) gMinuteLabel.hidden = YES;
-            } else {
-                gHourLabel.hidden = NO;
-                gHourLabel.text = ltHourString();
-                if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
-            }
+            // 时间1 拆分：时钟 / 分钟两个独立标签，中间平时不显示冒号。
+            // 177：compact 横排期间也不合并文本——由 LTAlt 引擎驱动分钟 label 滑到时钟后、
+            // 冒号 label 淡入、两个 label 各自等比缩小；这里始终保持 HH / mm 双文本。
+            gHourLabel.hidden = NO;
+            gHourLabel.text = ltHourString();
+            if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
         } else {
             // 时间1 合并（普通字体）或 时间2（axs66 可变字体）：完整时间（带冒号），分钟标签隐藏
             gHourLabel.hidden = NO;
@@ -1356,7 +1364,7 @@ static void dumpAndHideNative(void) {
             UIView *v = stack.lastObject; [stack removeLastObject];
 
             // 跳过自定义视图（含 compact 横排的隐藏时间标尺，避免被当成原生时间隐藏）
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) continue;
             // 状态栏与切换器窗口不处理（状态栏时间归其它插件）
@@ -1412,7 +1420,7 @@ static void restoreNativeTime(void) {
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             // 跳过插件自建 overlay（含 compact 隐藏时间标尺），否则隐藏的标尺会被当成原生时间恢复显示
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) continue;
             if (isStatusBarOrSwitcher(v)) {
@@ -1449,7 +1457,7 @@ static void restoreDateWeekNative(void) {
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             // 跳过插件自建 overlay（含 compact 隐藏时间标尺），否则隐藏标尺会被当成原生时间恢复显示
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) continue;
             if (isStatusBarOrSwitcher(v)) {
@@ -1511,7 +1519,7 @@ static void hideLockScreenExtras(void) {
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) {
                 for (UIView *sub in v.subviews) [stack addObject:sub];
@@ -1617,7 +1625,7 @@ static void restoreLockScreenExtras(void) {
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             // 跳过插件自建 overlay（含 compact 隐藏时间标尺），关闭插件恢复时也不碰它们
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) continue;
             if (isStatusBarOrSwitcher(v)) {
@@ -2064,12 +2072,14 @@ static void ensureContainer(void) {
     gHourLabel.adjustsFontSizeToFitWidth = NO;
     gHourLabel.textAlignment = NSTextAlignmentCenter;
     gMinuteLabel = makeLabel();
+    gColonLabel = makeLabel();   // 177：拆分 compact 横排冒号（默认隐藏，ENTER 淡入）
     gDateLabel = makeLabel();
     gWeekLabel = makeLabel();
     gLunarLabel = makeLabel();
     gCustomLabel = makeLabel();
     [gContainer addSubview:gHourLabel];
     [gContainer addSubview:gMinuteLabel];
+    [gContainer addSubview:gColonLabel];
     [gContainer addSubview:gDateLabel];
     [gContainer addSubview:gWeekLabel];
     [gContainer addSubview:gLunarLabel];
@@ -3550,7 +3560,7 @@ static void BTCompactSetNativeDateHidden(BOOL hidden) {
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
-            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel || v == gColonLabel ||
                 v == gDateLabel || v == gWeekLabel || v == gLunarLabel || v == gCustomLabel ||
                 v == gAltTimeLabel) continue;
             NSString *cls = NSStringFromClass([v class]);
@@ -4006,7 +4016,15 @@ static void LTAltReset(void) {
     if (gMinuteLabel) {
         gMinuteLabel.transform = CGAffineTransformIdentity;
         gMinuteLabel.alpha = 1.0;
+        if (gLTMinStdCenter.x > 0.0 || gLTMinStdCenter.y > 0.0) {
+            gMinuteLabel.center = gLTMinStdCenter;
+        }
         gMinuteLabel.hidden = !gTimeSplit;
+    }
+    if (gColonLabel) {
+        gColonLabel.transform = CGAffineTransformIdentity;
+        gColonLabel.alpha = 0.0;
+        gColonLabel.hidden = YES;
     }
     if (gDateLabel) gDateLabel.alpha = 1.0;
     if (gWeekLabel) gWeekLabel.alpha = 1.0;
@@ -4021,37 +4039,52 @@ static void LTAltMeasureGeometry(void) {
         ? gContainer.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     CGFloat centerX = containerW / 2.0;
 
-    // compact 统一显示完整时间（拆分时也合并为 HH:mm）
-    NSString *full = ltTimeString();
-    gHourLabel.text = full;
-    UIFont *tf = gHourLabel.font;
-    CGFloat wT = BTAltTextWidth(tf, full);
-    if (wT <= 1.0) wT = gLTTimeSize * 2.6;
+    BOOL split = (gTimeSplit && gMinuteLabel);
 
-    CGPoint C2 = gLTTimeStdCenter;
-    if (C2.x <= 0.0 && C2.y <= 0.0) C2 = gHourLabel.center;
+    // 先确保时间 label 文本正确（BTAltInkCenterDeltaY 依赖当前文本字形），再算标准 ink 中心
+    if (split) {
+        gHourLabel.text = ltHourString();
+        gMinuteLabel.text = ltMinuteString();
+    } else {
+        gHourLabel.text = ltTimeString();
+    }
+
+    // 时钟标准 ink 中心（transform=identity 的用户布局）
+    CGPoint C2h = gLTTimeStdCenter;
+    if (C2h.x <= 0.0 && C2h.y <= 0.0) C2h = gHourLabel.center;
     CGFloat timeDy = BTAltInkCenterDeltaY(gHourLabel);
-    gLTTimeOrigG = CGPointMake(C2.x, C2.y + timeDy);
+    gLTTimeOrigG = CGPointMake(C2h.x, C2h.y + timeDy);
+
+    // 分钟标准 ink 中心（拆分模式）
+    if (split) {
+        CGPoint C2m = gLTMinStdCenter;
+        if (C2m.x <= 0.0 && C2m.y <= 0.0) C2m = gMinuteLabel.center;
+        CGFloat minDy = BTAltInkCenterDeltaY(gMinuteLabel);
+        gLTMinOrigG = CGPointMake(C2m.x, C2m.y + minDy);
+    }
 
     BOOL useReal = (gDateWeekEnabled && gDateLabel && gWeekLabel &&
                     gDateLabel.text.length > 0 && gWeekLabel.text.length > 0);
     gLTUseRealDate = useReal;
 
     CGFloat cy = kBTCompactCenterY;
-    CGFloat timeCX = centerX;
-    CGFloat sEnd = 1.0;
-    CGFloat baseSize = gLTTimeSize > 0.0 ? gLTTimeSize : 18.0;
+    // 缩放基准优先用 label 实际字体字号（避免缓存异常），gLTTimeSize 仅兜底
+    CGFloat baseSize = (gHourLabel.font.pointSize > 0.0) ? gHourLabel.font.pointSize
+                                                         : (gLTTimeSize > 0.0 ? gLTTimeSize : 18.0);
 
+    // 日期/星期度量（有日期时）
+    CGFloat dateSize = 18.0, wD = 0.0, wW = 0.0;
+    UIFont *df = nil, *wf = nil;
     if (useReal) {
-        UIFont *df = gDateLabel.font ?: gDateFont;
-        UIFont *wf = gWeekLabel.font ?: gWeekFont;
-        CGFloat dateSize = (df && df.pointSize > 0.0) ? df.pointSize : gDateS;
+        df = gDateLabel.font ?: gDateFont;
+        wf = gWeekLabel.font ?: gWeekFont;
+        dateSize = (df && df.pointSize > 0.0) ? df.pointSize : gDateS;
         CGFloat weekSize = (wf && wf.pointSize > 0.0) ? wf.pointSize : gWeekS;
         gLTDateSize = dateSize;
 
-        CGFloat wD = gDateLabel.frame.size.width;
+        wD = gDateLabel.frame.size.width;
         if (wD <= 1.0) wD = BTAltTextWidth(df, gDateLabel.text);
-        CGFloat wW = BTAltTextWidth(wf, gWeekLabel.text);
+        wW = BTAltTextWidth(wf, gWeekLabel.text);
         if (wW <= 1.0) wW = weekSize * 2.2;
 
         gLTDateDeltaY = BTAltInkCenterDeltaY(gDateLabel);
@@ -4060,29 +4093,103 @@ static void LTAltMeasureGeometry(void) {
         gLTWeekOrig = BTAltWeekOrigCenter(wW);
 
         cy = gLTDateOrig.y + gLTDateDeltaY;
-        // 时间缩放到不大于日期字号（时间1 默认 18≈日期 18，sEnd=1 纯平移；用户把时间调大时缩小对齐；
-        // 不放大，避免 UILabel transform 放大导致文字发虚）
-        sEnd = MAX(0.55, MIN(1.0, dateSize / baseSize));
-        CGFloat wTs = wT * sEnd;
+    } else {
+        // 日期总开关关闭：compact 只保留居中时间，缩到内置 17pt（同样只缩不放）
+        gLTDateSize = kBTCompactTimeSize;
+    }
 
+    // compact 目标视觉字号：有日期对齐日期字号，无日期用内置 17
+    CGFloat cs = useReal ? dateSize : kBTCompactTimeSize;
+
+    // ===== 时间组度量：wTs=compact 态时间组总视觉宽；拆分时另得 HH/冒号/mm 三片段宽 =====
+    CGFloat wTs = 0.0, wHH = 0.0, wColon = 0.0, wMM = 0.0;
+    if (!split) {
+        // 非拆分：gHourLabel 单 label 显示完整 HH:mm（保持 175/176 已验证路径；文本已在函数开头设置）
+        NSString *full = gHourLabel.text;
+        UIFont *tf = gHourLabel.font;
+        CGFloat wT = BTAltTextWidth(tf, full);
+        if (wT <= 1.0) wT = baseSize * 2.6;
+        // 下限 0.05：用户可能把时间字号调得很大，必须能真正缩到日期字号；正常字号(18)时 s=1 不触发下限
+        CGFloat sEnd = MAX(0.05, MIN(1.0, cs / baseSize));
+        gLTTimeCompactS = sEnd;
+        wTs = wT * sEnd;
+    } else {
+        // 拆分：HH / 冒号 / mm 三片段，时钟、分钟各自等比缩放到统一视觉字号 cs（只缩不放，不放大发虚）
+        CGFloat hS = (gHourLabel.font.pointSize > 0.0) ? gHourLabel.font.pointSize
+                                                       : (gLTTimeSize > 0.0 ? gLTTimeSize : 18.0);
+        CGFloat mS = (gMinuteLabel.font.pointSize > 0.0) ? gMinuteLabel.font.pointSize
+                                                         : (gLTMinSize > 0.0 ? gLTMinSize : hS);
+        // 下限放到 0.05：大字号（如 180pt）也要能缩到 ~18pt 横排，否则 0.55 下限会让 compact 后仍巨大（真机“不变小”）
+        CGFloat sH = MAX(0.05, MIN(1.0, cs / hS));
+        CGFloat sM = MAX(0.05, MIN(1.0, cs / mS));
+        gLTTimeCompactS = sH;
+        gLTMinCompactS = sM;
+
+        UIFont *hf = gHourLabel.font;
+        UIFont *mf = gMinuteLabel.font;
+        wHH = BTAltTextWidth(hf, gHourLabel.text) * sH;
+        wMM = BTAltTextWidth(mf, gMinuteLabel.text) * sM;
+
+        // 冒号与时钟同字体同字重、字号 cs（不缩放）；按 advance 宽首尾相接，最接近原生 HH:mm 排版
+        UIFont *cf = hf ? [hf fontWithSize:cs] : nil;
+        if (!cf) cf = [UIFont systemFontOfSize:cs weight:UIFontWeightSemibold];
+        if (gColonLabel) {
+            gColonLabel.text = @":";
+            gColonLabel.font = cf;
+            gColonLabel.textColor = gHourLabel.textColor ?: [UIColor whiteColor];
+        }
+        wColon = BTAltTextWidth(cf, @":");
+        if (wColon <= 1.0) wColon = cs * 0.35;
+        gLTColonSize = cs;
+        wTs = wHH + wColon + wMM;
+    }
+
+    // ===== 横排布局：时间组 + 间距 + 日期 + 间距 + 星期，整体居中 =====
+    if (useReal) {
         CGFloat gapTD = MAX(kBTCompactGapTDMin, dateSize * kBTCompactGapTDRatio);
         CGFloat gapDW = kBTCompactGapDW;
         CGFloat totalW = wTs + gapTD + wD + gapDW + wW;
         CGFloat left = centerX - totalW / 2.0;
-        timeCX = left + wTs / 2.0;
+
+        if (!split) {
+            CGFloat timeCX = left + wTs / 2.0;
+            gLTTimeCompactG = CGPointMake(timeCX, cy);
+        } else {
+            // 三片段 advance 首尾相接：HH | 冒号 | mm
+            CGFloat hhCX = left + wHH / 2.0;
+            CGFloat colCX = left + wHH + wColon / 2.0;
+            CGFloat mmCX = left + wHH + wColon + wMM / 2.0;
+            gLTTimeCompactG = CGPointMake(hhCX, cy);
+            gLTMinCompactG = CGPointMake(mmCX, cy);
+            if (gColonLabel) {
+                placeCentered(gColonLabel, colCX, cy - (cs + 10.0) / 2.0, cs + 10.0, containerW);
+                CGFloat colDy = BTAltInkCenterDeltaY(gColonLabel);
+                gLTColonCenter = CGPointMake(colCX, cy - colDy);
+            }
+        }
+
         CGFloat dateCX = left + wTs + gapTD + wD / 2.0;
         CGFloat weekCX = left + wTs + gapTD + wD + gapDW + wW / 2.0;
-
-        gLTTimeCompactG = CGPointMake(timeCX, cy);
         gLTDateTo = CGPointMake(dateCX, cy - gLTDateDeltaY);
         gLTWeekTo = CGPointMake(weekCX, cy - gLTWeekDeltaY);
     } else {
-        // 日期总开关关闭：compact 只保留居中时间，缩到内置 17pt（同样只缩不放）
-        gLTDateSize = kBTCompactTimeSize;
-        sEnd = MAX(0.55, MIN(1.0, kBTCompactTimeSize / baseSize));
-        gLTTimeCompactG = CGPointMake(centerX, cy);
+        // 日期总开关关闭：时间组整体居中
+        CGFloat left = centerX - wTs / 2.0;
+        if (!split) {
+            gLTTimeCompactG = CGPointMake(centerX, cy);
+        } else {
+            CGFloat hhCX = left + wHH / 2.0;
+            CGFloat colCX = left + wHH + wColon / 2.0;
+            CGFloat mmCX = left + wHH + wColon + wMM / 2.0;
+            gLTTimeCompactG = CGPointMake(hhCX, cy);
+            gLTMinCompactG = CGPointMake(mmCX, cy);
+            if (gColonLabel) {
+                placeCentered(gColonLabel, colCX, cy - (cs + 10.0) / 2.0, cs + 10.0, containerW);
+                CGFloat colDy = BTAltInkCenterDeltaY(gColonLabel);
+                gLTColonCenter = CGPointMake(colCX, cy - colDy);
+            }
+        }
     }
-    gLTTimeCompactS = sEnd;
 }
 
 static void LTAltApplyDateWeek(CGFloat e) {
@@ -4118,6 +4225,8 @@ static void LTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     if (!gHourLabel || !gContainer) return;
     LTAltMeasureGeometry();
 
+    BOOL split = (gTimeSplit && gMinuteLabel);
+
     // capture 时间 label 当前真实视觉态（动画中途反向也从当前画面无缝继续）。
     // 不能用 transform 是否 identity 判据：时间1 默认字号 18≈日期 18，compact 终态 sEnd=1.0，
     // CGAffineTransformMakeScale(1,1) 等于 identity，稳定 compact 态会被误判成“原始布局”，
@@ -4141,6 +4250,26 @@ static void LTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     gLTTimeFromS = fromS;
     gLTTimeFromG = fromG;
 
+    // 拆分模式：分钟 label 同构 capture（它保留独立字体/字号，不与时钟合并）
+    if (split) {
+        CGFloat fromSM;
+        CGPoint fromGM;
+        if (inCompactVisual) {
+            fromSM = gLTMinCurS > 0.0 ? gLTMinCurS : gLTMinCompactS;
+            if (gLTMinCurVisualG.x != 0.0 || gLTMinCurVisualG.y != 0.0) {
+                fromGM = gLTMinCurVisualG;
+            } else {
+                fromGM = gLTMinCompactG;
+            }
+        } else {
+            fromSM = 1.0;
+            fromGM = gLTMinOrigG;
+        }
+        gLTMinFromS = fromSM;
+        gLTMinFromG = fromGM;
+        gLTColonFromAlpha = gColonLabel ? gColonLabel.alpha : 0.0;
+    }
+
     if (gLTUseRealDate) {
         gLTDateFrom = gDateLabel ? gDateLabel.center : gLTDateTo;
         gLTWeekFrom = gWeekLabel ? gWeekLabel.center : gLTWeekTo;
@@ -4149,21 +4278,38 @@ static void LTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     if (toTarget == 1) {
         gLTTimeToG = gLTTimeCompactG;
         gLTTimeToS = gLTTimeCompactS;
-        // 立即隐藏分钟 label：MeasureGeometry 已把 gHourLabel 切到完整 HH:mm，不能等下一次 refreshTexts
-        // （否则最长 0.12s 内“完整时间 + 分钟 label”重叠）。非拆分模式本就 hidden，重复设置无害。
-        if (gMinuteLabel) gMinuteLabel.hidden = YES;
+        if (split) {
+            // 拆分：分钟滑到时钟后拼成 HH:mm，冒号淡入；两个 label 都保持可见
+            gLTMinToG = gLTMinCompactG;
+            gLTMinToS = gLTMinCompactS;
+            if (gColonLabel) {
+                gColonLabel.hidden = NO;
+                gColonLabel.alpha = gLTColonFromAlpha;
+            }
+        } else {
+            // 非拆分：MeasureGeometry 已把 gHourLabel 切到完整 HH:mm，立即隐藏分钟 label，
+            // 不能等下一次 refreshTexts（否则最长 0.12s 内“完整时间 + 分钟 label”重叠）。
+            if (gMinuteLabel) gMinuteLabel.hidden = YES;
+        }
         if (!gDateWeekEnabled) BTCompactSetNativeDateHidden(YES);
         writeLog([NSString stringWithFormat:
-            @"[LT-SWITCH] ENTER 时间1→compact横排 realDate=%d timeG=%@ sEnd=%.3f dateTo=%@ weekTo=%@ dateSize=%.1f dt=%.0fms src=%@",
-            gLTUseRealDate, NSStringFromCGPoint(gLTTimeCompactG), gLTTimeCompactS,
+            @"[LT-SWITCH] ENTER 时间1→compact横排 realDate=%d split=%d timeG=%@ sEnd=%.3f minS=%.3f hS=%.1f mS=%.1f dateTo=%@ weekTo=%@ dateSize=%.1f dt=%.0fms src=%@",
+            gLTUseRealDate, split, NSStringFromCGPoint(gLTTimeCompactG), gLTTimeCompactS,
+            split ? gLTMinCompactS : 0.0,
+            gHourLabel.font.pointSize, (split && gMinuteLabel) ? gMinuteLabel.font.pointSize : 0.0,
             NSStringFromCGPoint(gLTDateTo), NSStringFromCGPoint(gLTWeekTo), gLTDateSize,
             BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
     } else {
         gLTTimeToG = gLTTimeOrigG;
         gLTTimeToS = 1.0;
+        if (split) {
+            gLTMinToG = gLTMinOrigG;
+            gLTMinToS = 1.0;
+            // 冒号留在横排目标位淡出（Apply 按 toAlpha=0 驱动），不立即 hidden
+        }
         writeLog([NSString stringWithFormat:
-            @"[LT-SWITCH] EXIT compact横排→时间1 fromG=%@ origG=%@ dt=%.0fms src=%@",
-            NSStringFromCGPoint(gLTTimeFromG), NSStringFromCGPoint(gLTTimeOrigG),
+            @"[LT-SWITCH] EXIT compact横排→时间1 split=%d fromG=%@ origG=%@ dt=%.0fms src=%@",
+            split, NSStringFromCGPoint(gLTTimeFromG), NSStringFromCGPoint(gLTTimeOrigG),
             BTMSinceInteraction(), gTickFromPoll ? @"poll" : @"link"]);
     }
 
@@ -4177,6 +4323,7 @@ static void LTAltApply(CGFloat t) {
     if (!gHourLabel) return;
     CGFloat e = BTAltEaseOut(t);
     gLTAltCurE = e;
+    BOOL split = (gTimeSplit && gMinuteLabel);
 
     CGFloat s = gLTTimeFromS + (gLTTimeToS - gLTTimeFromS) * e;
     CGPoint Gtarget = CGPointMake(
@@ -4194,6 +4341,33 @@ static void LTAltApply(CGFloat t) {
     gLTTimeCurS = s;
     gLTTimeCurVisualG = Gtarget;   // 记录当前视觉 ink 中心，供下次反向 StartAnim 无缝 capture（sEnd=1 时 transform 为 identity 也能正确取到 compact 位）
 
+    // 拆分模式：分钟 label 用同一套 ink 中心补偿公式，从用户位丝滑滑到时钟后并等比缩小
+    if (split) {
+        CGFloat sm = gLTMinFromS + (gLTMinToS - gLTMinFromS) * e;
+        CGPoint Gm = CGPointMake(
+            gLTMinFromG.x + (gLTMinToG.x - gLTMinFromG.x) * e,
+            gLTMinFromG.y + (gLTMinToG.y - gLTMinFromG.y) * e);
+        CGPoint C2m = gLTMinStdCenter;
+        if (C2m.x <= 0.0 && C2m.y <= 0.0) C2m = gMinuteLabel.center;
+        CGPoint CnewM = CGPointMake(Gm.x - sm * (gLTMinOrigG.x - C2m.x),
+                                    Gm.y - sm * (gLTMinOrigG.y - C2m.y));
+        gMinuteLabel.transform = CGAffineTransformMakeScale(sm, sm);
+        gMinuteLabel.center = CnewM;
+        gMinuteLabel.alpha = 1.0;
+        gMinuteLabel.hidden = NO;
+        gLTMinCurS = sm;
+        gLTMinCurVisualG = Gm;
+
+        // 冒号始终停在横排目标位，alpha 从 capture 起点插值到目标（ENTER→1 淡入 / EXIT→0 淡出），反向无缝
+        if (gColonLabel) {
+            CGFloat toAlpha = gLTAltTarget ? 1.0 : 0.0;
+            CGFloat a = gLTColonFromAlpha + (toAlpha - gLTColonFromAlpha) * e;
+            gColonLabel.alpha = a;
+            gColonLabel.hidden = (a <= 0.01);
+            gColonLabel.center = gLTColonCenter;
+        }
+    }
+
     if (gLTUseRealDate) LTAltApplyDateWeek(e);
 }
 
@@ -4209,6 +4383,7 @@ static void LTAltStep(NSTimeInterval now, BOOL want) {
         LTAltApply(t);
         if (t >= 1.0) {
             gLTAltAnimating = NO;
+            BOOL split = (gTimeSplit && gMinuteLabel);
             if (gLTAltTarget) {
                 // ENTER-DONE：日期/星期精确落点（时间 label 末帧已由 LTAltApply(1) 落位）
                 if (gLTUseRealDate) {
@@ -4217,10 +4392,29 @@ static void LTAltStep(NSTimeInterval now, BOOL want) {
                 }
                 gLTTimeCurVisualG = gLTTimeCompactG;   // 稳定 compact 态视觉中心（供 EXIT capture）
                 gLTTimeCurS = gLTTimeCompactS;
+                if (split) {
+                    // 分钟精确落到 compact 位（与 Apply(1) 同公式，消除末帧浮点误差）
+                    gMinuteLabel.transform = CGAffineTransformMakeScale(gLTMinCompactS, gLTMinCompactS);
+                    CGPoint C2m = gLTMinStdCenter;
+                    if (C2m.x <= 0.0 && C2m.y <= 0.0) C2m = gMinuteLabel.center;
+                    gMinuteLabel.center = CGPointMake(
+                        gLTMinCompactG.x - gLTMinCompactS * (gLTMinOrigG.x - C2m.x),
+                        gLTMinCompactG.y - gLTMinCompactS * (gLTMinOrigG.y - C2m.y));
+                    gMinuteLabel.alpha = 1.0;
+                    gMinuteLabel.hidden = NO;
+                    gLTMinCurVisualG = gLTMinCompactG;
+                    gLTMinCurS = gLTMinCompactS;
+                    if (gColonLabel) {
+                        gColonLabel.alpha = 1.0;
+                        gColonLabel.hidden = NO;
+                        gColonLabel.center = gLTColonCenter;
+                    }
+                }
                 writeLog([NSString stringWithFormat:
-                    @"[LT-SWITCH] ENTER-DONE timeG=%@ s=%.3f hourCenter=%@ realDate=%d",
+                    @"[LT-SWITCH] ENTER-DONE timeG=%@ s=%.3f hourCenter=%@ split=%d minS=%.3f realDate=%d",
                     NSStringFromCGPoint(gLTTimeCompactG), gLTTimeCompactS,
-                    NSStringFromCGPoint(gHourLabel.center), gLTUseRealDate]);
+                    NSStringFromCGPoint(gHourLabel.center), split,
+                    split ? gLTMinCompactS : 0.0, gLTUseRealDate]);
             } else {
                 // EXIT-DONE：恢复时间1 用户布局
                 gHourLabel.transform = CGAffineTransformIdentity;
@@ -4228,7 +4422,22 @@ static void LTAltStep(NSTimeInterval now, BOOL want) {
                 gHourLabel.alpha = 1.0;
                 gLTTimeCurS = 1.0;
                 gLTTimeCurVisualG = gLTTimeOrigG;       // 回到标准视觉中心（供下次 ENTER capture）
-                if (gMinuteLabel) gMinuteLabel.hidden = !gTimeSplit;
+                if (split) {
+                    // 分钟归位到用户拆分位置
+                    gMinuteLabel.transform = CGAffineTransformIdentity;
+                    gMinuteLabel.center = gLTMinStdCenter;
+                    gMinuteLabel.alpha = 1.0;
+                    gMinuteLabel.hidden = NO;
+                    gLTMinCurS = 1.0;
+                    gLTMinCurVisualG = gLTMinOrigG;
+                    if (gColonLabel) {
+                        gColonLabel.transform = CGAffineTransformIdentity;
+                        gColonLabel.alpha = 0.0;
+                        gColonLabel.hidden = YES;
+                    }
+                } else {
+                    if (gMinuteLabel) gMinuteLabel.hidden = YES;
+                }
                 if (gDateLabel) gDateLabel.alpha = 1.0;
                 if (gWeekLabel) gWeekLabel.alpha = 1.0;
                 if (gLunarLabel) gLunarLabel.alpha = 1.0;
@@ -4252,11 +4461,22 @@ static void LTAltTick(NSTimeInterval now, UIWindow *win, BOOL hasCard,
     if (!gContainer || !gHourLabel) return;
 
     // 时间1 时间 label 标准底部（gContainer 坐标 → win 坐标，与 cardTop 同一视觉时基）
+    // 177：拆分模式时钟/分钟字号、y 可能不同，取两者 label 底部最大值，避免分钟更靠下时漏判遮挡
     CGFloat timeBottomWin = CGFLOAT_MAX;
+    CGFloat timeBottomContainer = CGFLOAT_MAX;
     if (gLTTimeStdCenter.y > 0.0) {
         CGFloat h = gLTTimeSize + 10.0;
-        CGPoint bottomInContainer = CGPointMake(gLTTimeStdCenter.x,
-                                                gLTTimeStdCenter.y + h / 2.0);
+        timeBottomContainer = gLTTimeStdCenter.y + h / 2.0;
+    }
+    if (gTimeSplit && gLTMinStdCenter.y > 0.0) {
+        CGFloat hm = gLTMinSize + 10.0;
+        CGFloat minBottom = gLTMinStdCenter.y + hm / 2.0;
+        if (timeBottomContainer == CGFLOAT_MAX || minBottom > timeBottomContainer) {
+            timeBottomContainer = minBottom;
+        }
+    }
+    if (timeBottomContainer < CGFLOAT_MAX) {
+        CGPoint bottomInContainer = CGPointMake(gLTTimeStdCenter.x, timeBottomContainer);
         if (win) {
             CGPoint p = BTVisualPointInWindow(gContainer, bottomInContainer, win);
             timeBottomWin = p.y;
@@ -5544,8 +5764,17 @@ static void applyStyles(void) {
             gMinuteLabel.textColor = mColor;
             gMinuteLabel.layer.affineTransform = CGAffineTransformIdentity;
             gMinuteLabel.hidden = NO;
+            // 177：缓存分钟标准布局几何，供 LTAlt 拆分双 label 横排测量与 EXIT 精确恢复
+            gLTMinStdCenter = gMinuteLabel.center;
+            gLTMinSize = mS;
         } else {
             gMinuteLabel.hidden = YES;
+        }
+        // 177：冒号平时隐藏（compact ENTER 时由 LTAlt 引擎配置字体并淡入）
+        if (gColonLabel) {
+            gColonLabel.transform = CGAffineTransformIdentity;
+            gColonLabel.alpha = 0.0;
+            gColonLabel.hidden = YES;
         }
         // 175：时间1 compact 开启时，应用样式后立即扫描一次卡片并唤醒检测（与时间2 末尾 BTShrinkPoll 对齐）
         if (gTime1Compact) BTShrinkPoll();
