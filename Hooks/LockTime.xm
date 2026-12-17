@@ -963,11 +963,11 @@ static void *kWidgetOriginalFrameKey = &kWidgetOriginalFrameKey;
 static NSHashTable<UIView *> *gTrackedWidgets = nil;
 
 // ===================== 原生锁头图标（LOCKGlyph）位置 / 缩放状态 =====================
-// 面板合并项 LockXY = “X,Y”，语义为“相对系统原生位置的偏移量(pt)”：0,0 沿用原位，
+// 面板合并项 LockXY = “X,Y”，语义为“相对系统原生 center 的偏移量(pt)”：0,0 沿用原位，
 // 如 0,18 表示整体下移 18pt；LockScale=1 不缩放（<1 缩小，>1 放大）。
-// 位移/缩放一律叠加在 view.transform 上，不主动改写 center、不做窗口坐标转换：
-// 系统每次 layoutSubviews 按约束把 center 复位也不影响 transform 偏移；解锁时父容器上滑/淡出
-// 会自然带着锁头从自定义位置一起飞走，不会先跳回原生位置。
+// 位移写 center（superview 坐标系内固定偏移，不做 window 坐标转换），缩放只走 transform；
+// 解锁时不 restore，锁头作为子视图在 superview 内保持偏移并跟随父容器上滑/淡出一起飞走。
+// 注意：不要把平移塞进 transform——系统 layout 设 frame 时会反算 center 把平移抵消（167 教训）。
 static CGFloat gLockX = 0;
 static CGFloat gLockY = 0;
 static CGFloat gLockScale = 1.0;
@@ -1724,12 +1724,15 @@ static void restoreLockGlyph(UIView *v) {
     v.hidden = NO;
 }
 
-// 套用锁头位置 / 缩放：LockXY 为相对原生 center 的偏移(pt)，LockScale 为缩放倍数。
-// 只写 transform（平移 + 缩放），不写 center、不做 convertPoint：
-//  1) 系统 layoutSubviews 按约束重置 center 时，transform 偏移仍在，视觉位置稳定；
-//  2) 解锁时父容器（CSCoverSheetView / SBCoverSheetPositionView）上滑淡出，锁头作为子视图
-//     从自定义位置跟随动画，不会被我们先 restore 回原生位置而产生“跳回”；
-//  3) 不做 window→superview 转换，避免父容器动画期间坐标系每帧变化导致 target 抖动 / 飞走。
+// 套用锁头位置 / 缩放（168 修正：167 纯 transform 平移会被系统 layout 设 frame 时反算 center 抵消——
+// 真机日志实证 center 被补偿成 origCenter-平移量、视觉纹丝不动）。
+// 回归真机验证可移动的 center 方案，并修掉旧版解锁跳动的两个根因：
+//  1) 位移直接写 center = 缓存原生 center + (gLockX,gLockY)，坐标始终在锁头 superview 坐标系内，
+//     不做 window→superview 的 convertPoint：解锁时父容器上滑，锁头作为子视图在 superview 内保持
+//     固定偏移并跟随一起飞走，不会因父容器位移算出错误 center 而跳动 / 钉在屏幕上；
+//  2) transform 只负责缩放（不含平移），避免平移被系统设 frame 时的几何反算抵消；
+//  3) 仅当用户设置了非 0 偏移或非 1 缩放时才干预，默认 0,0 / 1.0 完全交给系统，不干扰解锁动画；
+//  4) 解锁信号只做诊断 + 首帧 reapply，绝不 restore 回原生位置（那正是“解锁跳回”的来源）。
 static void applyLockGlyph(UIView *v) {
     if (!prefEnabled()) { restoreLockGlyph(v); return; }
     if (!isLockGlyphClass(v)) return;
@@ -1747,18 +1750,32 @@ static void applyLockGlyph(UIView *v) {
     CGFloat s = gLockScale;
     if (s <= 0) s = 1.0;
     CGFloat dx = gLockX, dy = gLockY;
+    BOOL moved = (dx != 0.0 || dy != 0.0);
+    BOOL scaled = (fabs(s - 1.0) > 0.001);
 
-    // 组合顺序：原生 transform × 平移(dx,dy) × 缩放(s)。平移在缩放之后作用，偏移量不被缩放。
-    CGAffineTransform target = origTransform;
-    target = CGAffineTransformTranslate(target, dx, dy);
-    target = CGAffineTransformScale(target, s, s);
+    // 目标 center 始终是 superview 坐标系内相对原生 center 的固定偏移（不随父容器移动而变）。
+    CGPoint targetCenter = CGPointMake(origCenter.x + dx, origCenter.y + dy);
+    // transform 仅缩放；平移交给 center，避免系统设 frame 时的几何反算抵消。
+    CGAffineTransform targetTf = CGAffineTransformScale(origTransform, s, s);
+
+    CGPoint beforeCenter = v.center;
+    CGAffineTransform beforeTf = v.transform;
+
+    v.hidden = NO;
+    // 先缩放、后定位（与真机验证过的旧版顺序一致）；幂等写入，值相同不重复赋值。
+    if (scaled && !CGAffineTransformEqualToTransform(beforeTf, targetTf)) {
+        v.transform = targetTf;
+    }
+    if (moved && !CGPointEqualToPoint(beforeCenter, targetCenter)) {
+        v.center = targetCenter;
+    }
 
     // 解锁后 2.5s 内的 layout 序列也记录（每次解锁最多 40 条），用于确认系统是否在动画中改写 center/transform。
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     BOOL nearUnlock = (gLockUnlockSignalAt > 0 && (now - gLockUnlockSignalAt) < 2.5);
     BOOL logThis = (gLockDiagCount < 12) || (nearUnlock && gLockUnlockDiagCount < 40);
 
-    // 记录系统 layout 后的当前值（我们套用之前），便于对比系统是否复位。
+    // 记录写入前 / 目标 / 写入后读回值，便于区分“没写进去”与“写对后被系统下一帧覆盖”。
     if (logThis) {
         if (gLockDiagCount < 12) gLockDiagCount++;
         else gLockUnlockDiagCount++;
@@ -1767,17 +1784,15 @@ static void applyLockGlyph(UIView *v) {
             [subs appendFormat:@" %@(%@)", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame)];
         }
         writeLog([NSString stringWithFormat:
-            @"[LOCK-DIAG] %@ scale=%.2f off=(%.1f,%.1f) origCenter=%@ sysCenter=%@ sysTf=%@ targetTf=%@ frame=%@ subviews=%lu subs=%@ path=%@",
+            @"[LOCK-DIAG] %@ scale=%.2f off=(%.1f,%.1f) orig=%@ sysC=%@ tgtC=%@ rbC=%@ sysTf=%@ tgtTf=%@ frame=%@ sub=%lu subs=%@ path=%@",
             NSStringFromClass([v class]), s, dx, dy,
-            NSStringFromCGPoint(origCenter), NSStringFromCGPoint(v.center),
-            NSStringFromCGAffineTransform(v.transform), NSStringFromCGAffineTransform(target),
+            NSStringFromCGPoint(origCenter),
+            NSStringFromCGPoint(beforeCenter),
+            NSStringFromCGPoint(targetCenter),
+            NSStringFromCGPoint(v.center),
+            NSStringFromCGAffineTransform(beforeTf),
+            NSStringFromCGAffineTransform(targetTf),
             NSStringFromCGRect(v.frame), (unsigned long)v.subviews.count, subs, viewPath(v)]);
-    }
-
-    v.hidden = NO;
-    // 幂等：目标 transform 与当前一致就不重复设置，避免高频 layout 触发无谓的布局 / 动画。
-    if (!CGAffineTransformEqualToTransform(v.transform, target)) {
-        v.transform = target;
     }
 }
 
@@ -5592,12 +5607,13 @@ static BOOL gDateRestoring = NO;
 }
 %end
 
-// ===================== hook：锁屏解锁信号（仅诊断，不再主动还原锁头） =====================
+// ===================== hook：锁屏解锁信号（仅诊断 + 首帧 reapply，不还原锁头） =====================
 // 历史方案在 setLocked:NO 时立即 restoreLockGlyph 回原生 center/transform 并 lockout 1.2s，
 // 这正是“解锁瞬间锁头跳回原生位置”的直接来源；且 iOS17 私有头 SBLockScreenManager 已无
-// setLocked:（Theos 自带头同样没有），该 hook 疑似旧 iOS 遗留、运行时不触发。新方案锁头位移/
-// 缩放只走 transform，解锁时保持自定义偏移跟随父容器动画，不再 restore。这里保留信号诊断，
-// 并额外 hook iOS17 确定存在的 setUIUnlocking:，用于确认真实解锁时机与锁头坐标变化。
+// setLocked:（Theos 自带头同样没有，167 真机日志 0 次命中），该 hook 是旧 iOS 遗留。
+// 168 起锁头位移走 superview 内固定 center 偏移 + transform 仅缩放，解锁时保持偏移跟随父容器
+// 动画飞走，绝不 restore。这里保留 setLocked: 纯诊断（兼容旧系统/其它路径），并 hook iOS17
+// 确定存在的 setUIUnlocking:（167 真机日志确认命中），在解锁首帧前 reapply 一次偏移。
 %hook SBLockScreenManager
 - (void)setLocked:(BOOL)locked {
     %orig;
