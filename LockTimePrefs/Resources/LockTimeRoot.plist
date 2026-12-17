@@ -29,7 +29,7 @@
 			<key>label</key>
 			<string>时间1</string>
 			<key>footerText</key>
-			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。开启「拆分时钟与分钟」后，时钟与分钟的字号、粗细、颜色、字体都可分别设置（分钟项仅在拆分开启时显示）；位置仍按“时钟X,Y/分钟X,Y”分别填写。字体均从底部「字体库」选择。</string>
+			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。开启「拆分时钟与分钟」后，时钟与分钟的字号、粗细、颜色、字体都可分别设置（分钟项仅在拆分开启时显示）；位置仍按“时钟X,Y/分钟X,Y”分别填写。字体均从底部「字体库」选择。开启「音乐/通知遮挡时切换小时间横排」后，音乐大封面展开、或通知/音乐卡上移遮挡时间时，时间会缩到顶部与日期、星期排成一行（iOS27 风格），卡片收起或消失后自动恢复；拆分时钟与分钟时会临时合并为完整时间。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -144,6 +144,16 @@
 			<string>TimeSplit</string>
 			<key>showWhenValue</key>
 			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>Time1Compact</string>
+			<key>label</key>
+			<string>音乐/通知遮挡时切换小时间横排</string>
 		</dict>
 
 		<dict>

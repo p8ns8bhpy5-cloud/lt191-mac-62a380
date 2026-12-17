@@ -273,6 +273,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
             @"TimeSizeWeight": @"textformat.size",
             @"TimeColorHex": @"paintpalette.fill",
             @"TimeFont": @"textformat",
+            @"Time1Compact": @"rectangle.compress.vertical",
             // 时间2
             @"Time2Enabled": @"clock.badge.checkmark.fill",
             @"BTHeight": @"arrow.up.and.down",
