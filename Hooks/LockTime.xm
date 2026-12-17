@@ -811,7 +811,7 @@ static BOOL           gAltUseRealDate = NO;  // YES=用 gDateLabel/gWeekLabel �
 static CGPoint        gAltDateOrig, gAltWeekOrig;   // 用户设置的原始 center（按配置复刻，退出终点）
 static CGPoint        gAltDateTo, gAltWeekTo;       // compact 横排目标 center
 static CGPoint        gAltDateFrom, gAltWeekFrom;   // 本次动画起点 center（中途反向 capture 当前视觉）
-static CGPoint        gAltLunarOrig, gAltLunarTo, gAltLunarFrom; // 农历（若开启）跟随日期滑动
+// 171：农历不参与 compact 滑动，无 gAltLunar* 动画变量；它始终由 layoutDateWeekViews 固定在用户设置位置。
 static CGFloat        gAltCurE = 0.0;              // 当前动画 ease 进度（供 refreshTexts 重放日期位置）
 static CGFloat        gAltDateDeltaY = 0.0, gAltWeekDeltaY = 0.0; // 日期/星期 ink 中心相对 center 的 δ
 static CGFloat        gAltDateSize = 18.0;         // 日期实际 pointSize（时间缩放对齐用）
@@ -3464,17 +3464,17 @@ static CGPoint BTAltWeekOrigCenter(CGFloat textW) {
     return CGPointMake(gWeekX, gWeekY + (gWeekS + 10.0) / 2.0);
 }
 
-// 按 ease 进度 e 平滑移动日期/星期/农历；真实 label 滑动，不做 alpha 交叉。
+// 按 ease 进度 e 平滑移动日期/星期；真实 label 滑动，不做 alpha 交叉。
 // 终点随当前动画方向选择：ENTER(target=1)滑向 compact 横排位 gAltDateTo；
 // EXIT(target=0)滑回用户原始位 gAltDateOrig。绝不能固定用 gAltDateTo——EXIT 时 MeasureGeometry
 // 会把它重算成 compact 位，那样日期退出全程不动、末帧才被 layoutDateWeekViews 硬拉回（跳变）。
 // 起点 gAltDateFrom 由 StartAnim 从“当前真实 center”capture，故动画中途反向也从当前位置平滑继续。
+// 171：农历不参与本动画，始终由 layoutDateWeekViews 固定在用户设置位置（refreshTexts/EXIT-DONE 都会重建）。
 static void BTAltApplyDateWeek(CGFloat e) {
     if (!gAltUseRealDate) return;   // 日期总开关关闭：compact 仅居中时间，无日期可滑动
     BOOL toCompact = (gAltTarget == 1);
     CGPoint dTo = toCompact ? gAltDateTo : gAltDateOrig;
     CGPoint wTo = toCompact ? gAltWeekTo : gAltWeekOrig;
-    CGPoint lTo = toCompact ? gAltLunarTo : gAltLunarOrig;
     if (gDateLabel) {
         gDateLabel.center = CGPointMake(
             gAltDateFrom.x + (dTo.x - gAltDateFrom.x) * e,
@@ -3487,13 +3487,6 @@ static void BTAltApplyDateWeek(CGFloat e) {
             gAltWeekFrom.y + (wTo.y - gAltWeekFrom.y) * e);
         gWeekLabel.alpha = 1.0;
     }
-    // 农历（若开启）：与日期同模型插值，垂直留在自己的 Y（默认在日期下方），中途反向也无缝
-    if (gLunarLabel && gLunarEnabled) {
-        gLunarLabel.center = CGPointMake(
-            gAltLunarFrom.x + (lTo.x - gAltLunarFrom.x) * e,
-            gAltLunarFrom.y + (lTo.y - gAltLunarFrom.y) * e);
-        gLunarLabel.alpha = 1.0;
-    }
 }
 
 // refreshTexts 调 layoutDateWeekViews 后，compact 态会把日期/星期重置回用户原位，
@@ -3505,7 +3498,7 @@ static void BTAltReapplyDateWeek(void) {
     } else if (gAltTarget == 1) {
         if (gDateLabel) gDateLabel.center = gAltDateTo;
         if (gWeekLabel) gWeekLabel.center = gAltWeekTo;
-        if (gLunarLabel && gLunarEnabled) gLunarLabel.center = gAltLunarTo;
+        // 171：农历不重放，保持 layoutDateWeekViews 设定的用户原位（不随日期/星期滑动）。
     }
 }
 
@@ -3685,14 +3678,7 @@ static void BTAltMeasureGeometry(void) {
         gAltG1 = CGPointMake(timeCX, cy);
         gAltDateTo = CGPointMake(dateCX, cy - gAltDateDeltaY);
         gAltWeekTo = CGPointMake(weekCX, cy - gAltWeekDeltaY);
-
-        // 农历（若开启）：原始 center + 跟随日期的总水平位移，垂直留在自己的 Y
-        if (gLunarLabel && gLunarEnabled) {
-            CGFloat wL = gLunarLabel.frame.size.width;
-            if (wL <= 1.0) wL = BTAltTextWidth(gLunarLabel.font, gLunarLabel.text);
-            gAltLunarOrig = CGPointMake(gLunarX - wL / 2.0, gLunarY + (gLunarS + 10.0) / 2.0);
-            gAltLunarTo = CGPointMake(gAltLunarOrig.x + (gAltDateTo.x - gAltDateOrig.x), gAltLunarOrig.y);
-        }
+        // 171：农历不参与 compact 横排，不计算 gAltLunarTo，保持 layoutDateWeekViews 的用户原位。
     } else {
         // ===== 日期总开关关闭：不显示任何内置日期，compact 只保留居中时间 =====
         // 时间水平居中（timeCX 已初始化为 centerX），垂直用固定 kBTCompactCenterY；
@@ -3764,7 +3750,7 @@ static void BTAltStartAnim(NSTimeInterval now, NSInteger toTarget) {
     if (gAltUseRealDate) {
         gAltDateFrom = gDateLabel ? gDateLabel.center : gAltDateTo;
         gAltWeekFrom = gWeekLabel ? gWeekLabel.center : gAltWeekTo;
-        if (gLunarLabel && gLunarEnabled) gAltLunarFrom = gLunarLabel.center;
+        // 171：农历不参与动画，无需 capture 起点。
     }
 
     if (toTarget == 1) {
@@ -3906,7 +3892,7 @@ static void BTAltStep(NSTimeInterval now, BOOL wantAlt) {
                     // 双保险：日期/星期精确落到横排目标位（末帧 BTAltApply 已设，这里防 refreshTexts 等重置）
                     if (gDateLabel) gDateLabel.center = gAltDateTo;
                     if (gWeekLabel) gWeekLabel.center = gAltWeekTo;
-                    if (gLunarLabel && gLunarEnabled) gLunarLabel.center = gAltLunarTo;
+                    // 171：农历不落点、不滑动，保持用户设置位置。
                     CGAffineTransform etf = gHourLabel.transform;
                     writeLog([NSString stringWithFormat:
                         @"[ALT-SWITCH] ENTER-DONE 已缩到compact横排(设置项日期) timeG=%@ dateTo=%@ weekTo=%@ "
