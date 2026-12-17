@@ -2,7 +2,7 @@ Package: com.xiaoyu.locktime
 Name: 漾 时 (LockTime)
 Version: 1.2.0-1
 Architecture: iphoneos-arm64
-Description: 漾 时 · 锁屏时间增强（时间1自定义 / 时间2可变字体大时间，互锁）
+Description: 锁屏时间自定义
 Maintainer: 小鱼 <xiaoyu@example.com>
 Author: 小鱼 <xiaoyu@example.com>
 Section: Tweaks
