@@ -31,7 +31,7 @@
 			<key>label</key>
 			<string>时间 壹</string>
 			<key>footerText</key>
-			<string>与时间 贰 互斥，同时只启用一个；都关闭则恢复系统原生时间。开启拆分后，时钟与分钟的位置、字号、粗细、颜色、字体可分别设置（分钟项仅拆分时显示）。</string>
+			<string>与时间 贰 互斥；拆分后时钟、分钟可分别设置。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -52,6 +52,16 @@
 			<string>TimeSplit</string>
 			<key>label</key>
 			<string>拆分时钟与分钟</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>Time1Compact</string>
+			<key>label</key>
+			<string>音乐/通知遮挡时紧凑横排</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -151,16 +161,6 @@
 			<key>showWhenValue</key>
 			<integer>1</integer>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>key</key>
-			<string>Time1Compact</string>
-			<key>label</key>
-			<string>音乐/通知遮挡时紧凑横排</string>
-		</dict>
 
 		<dict>
 			<key>cell</key>
@@ -168,7 +168,7 @@
 			<key>label</key>
 			<string>时间 贰 · 大时间拉长</string>
 			<key>footerText</key>
-			<string>通知或音乐卡片出现时自动回缩；大封面展开时自动缩为顶部紧凑横排。</string>
+			<string>卡片出现自动回缩，大封面时缩为紧凑横排。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -273,7 +273,7 @@
 			<key>label</key>
 			<string>日期与星期</string>
 			<key>footerText</key>
-			<string>日期与星期共用字体；位置、字号、粗细、颜色可分别设置。紧凑横排时自动靠成一组，退出后恢复原位置。</string>
+			<string>共用字体，样式可分别设置；紧凑横排时自动靠拢。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -368,7 +368,7 @@
 			<key>label</key>
 			<string>农历</string>
 			<key>footerText</key>
-			<string>独立的位置、字号、粗细与颜色；字体在底部字体库选择。</string>
+			<string>样式独立设置，字体见底部字体库。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -433,7 +433,7 @@
 			<key>label</key>
 			<string>自定义文本</string>
 			<key>footerText</key>
-			<string>留空则不显示；字体在底部字体库选择。</string>
+			<string>留空不显示，字体见底部字体库。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -498,7 +498,7 @@
 			<key>label</key>
 			<string>功能设置</string>
 			<key>footerText</key>
-			<string>锁头位置为相对系统原位的偏移（X,Y），单位 pt，0,0 为默认；缩放 1.0 为原始大小。</string>
+			<string>锁头偏移为相对原位的 X,Y（pt，0,0 默认）；缩放 1.0 为原大小。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -535,7 +535,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>所有字体统一在此选择；也可用 Filza 把 ttf/otf/ttc 放入 /var/mobile/LockTime/Fonts 后刷新。</string>
+			<string>字体统一在此选择；也可将 ttf/otf/ttc 放入 /var/mobile/LockTime/Fonts 后刷新。</string>
 			<key>label</key>
 			<string>字体库</string>
 		</dict>
