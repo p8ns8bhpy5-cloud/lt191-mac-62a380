@@ -46,7 +46,7 @@
         [_cardView addSubview:_iconView];
 
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.text = @"锁屏时间";
+        _nameLabel.text = @"漾 时";
         _nameLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightBold];
         _nameLabel.textColor = [UIColor labelColor];
         [_cardView addSubview:_nameLabel];

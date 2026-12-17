@@ -126,9 +126,70 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
 
 @end
 
-@interface LockTimePrefsRootListController () <UIDocumentPickerDelegate>
+@interface LockTimePrefsRootListController () <UIDocumentPickerDelegate, UIColorPickerViewControllerDelegate>
 @property (nonatomic, strong) LockTimeHeaderView *lt_headerView;
+@property (nonatomic, strong) UIColorPickerViewController *lt_colorPicker;
+@property (nonatomic, copy) NSString *lt_colorKey;
+@property (nonatomic, assign) NSInteger lt_colorSegment;
 @end
+
+// 178：颜色选择器工具——“RRGGBB,alpha(0-100)” ↔ UIColor；cell 左侧圆形色块。
+static UIColor *LTColorFromSegmentString(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || !s.length) return [UIColor whiteColor];
+    NSString *hex = s;
+    CGFloat alphaPct = 100.0;
+    NSRange comma = [s rangeOfString:@","];
+    if (comma.location != NSNotFound) {
+        hex = [s substringToIndex:comma.location];
+        NSString *ap = [[s substringFromIndex:comma.location + 1]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (ap.length) alphaPct = ap.doubleValue;
+    }
+    hex = [[hex stringByReplacingOccurrencesOfString:@"#" withString:@""]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].uppercaseString;
+    unsigned int v = 0;
+    if (hex.length == 6 && [[NSScanner scannerWithString:hex] scanHexInt:&v]) {
+        CGFloat a = MAX(0.0, MIN(1.0, alphaPct / 100.0));
+        return [UIColor colorWithRed:((v >> 16) & 0xFF) / 255.0
+                               green:((v >> 8) & 0xFF) / 255.0
+                                blue:(v & 0xFF) / 255.0 alpha:a];
+    }
+    return [UIColor whiteColor];
+}
+
+static NSString *LTHexAlphaStringFromColor(UIColor *color) {
+    if (!color) color = [UIColor whiteColor];
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    // 色轮返回的颜色为 RGB 兼容空间，getRed 直接可取；极少数灰度空间用 CGColor 组件兜底。
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGColorRef cg = color.CGColor;
+        size_t n = CGColorGetNumberOfComponents(cg);
+        const CGFloat *c = CGColorGetComponents(cg);
+        if (n >= 4 && c) { r = c[0]; g = c[1]; b = c[2]; a = c[3]; }
+        else if (n == 2 && c) { r = g = b = c[0]; a = c[1]; }
+        else { r = g = b = 1.0; a = 1.0; }
+    }
+    int ri = (int)lround(MAX(0.0, MIN(1.0, r)) * 255.0);
+    int gi = (int)lround(MAX(0.0, MIN(1.0, g)) * 255.0);
+    int bi = (int)lround(MAX(0.0, MIN(1.0, b)) * 255.0);
+    int ai = (int)lround(MAX(0.0, MIN(1.0, a)) * 100.0);
+    return [NSString stringWithFormat:@"%02X%02X%02X,%d", ri, gi, bi, ai];
+}
+
+static UIImage *LTColorDotImage(UIColor *color) {
+    CGFloat d = 22.0;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(d, d), NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGRect circle = CGRectMake(1.5, 1.5, d - 3.0, d - 3.0);
+    CGContextSetFillColorWithColor(ctx, (color ?: [UIColor whiteColor]).CGColor);
+    CGContextFillEllipseInRect(ctx, circle);
+    CGContextSetStrokeColorWithColor(ctx, [[UIColor separatorColor] CGColor]);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextStrokeEllipseInRect(ctx, circle);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
 
 @implementation LockTimePrefsRootListController
 
@@ -147,7 +208,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"锁屏时间";
+    self.title = @"漾 时";
     self.view.tintColor = LTThemeColor();
     self.table.tintColor = LTThemeColor();
     [self lt_installHeader];
@@ -211,6 +272,22 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         if ([sub isKindOfClass:[UISwitch class]]) {
             ((UISwitch *)sub).onTintColor = LTThemeColor();
         }
+    }
+
+    // 每次显示先恢复文本自适应默认，避免 cell 复用把颜色行的缩小设置带到其他行。
+    cell.textLabel.adjustsFontSizeToFitWidth = NO;
+    cell.textLabel.minimumScaleFactor = 1.0;
+
+    // 178：颜色按钮行：左侧显示当前颜色圆点，不使用 SF Symbol 图标；标题追加当前色值，小屏自动缩小防截断。
+    NSNumber *colorSegNum = [specifier propertyForKey:@"colorSegment"];
+    if (colorSegNum != nil) {
+        NSString *colorKey = [specifier propertyForKey:@"key"];
+        NSString *raw = [self lt_colorSegmentRawForKey:colorKey segment:colorSegNum.integerValue];
+        cell.imageView.image = LTColorDotImage(LTColorFromSegmentString(raw));
+        cell.imageView.contentMode = UIViewContentModeCenter;
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+        cell.textLabel.minimumScaleFactor = 0.7;
+        return;
     }
 
     // 仅开关行 / 按钮行加左侧图标；文本输入行（PSEditTextCell）布局特殊，保持系统原样避免错位。
@@ -330,6 +407,8 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     [self lt_bindFontActions];
     // 给“选择字体”按钮动态追加当前已选字体名
     [self lt_refreshFontButtonTitles];
+    // 178：给颜色按钮动态追加当前 #RRGGBB · 透明度
+    [self lt_refreshColorButtonTitles];
     return _specifiers;
 }
 
@@ -384,6 +463,17 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         if (parts.count) return [self lt_trim:parts.firstObject];
         return @"";
     }
+    // 178：TimeXY 是“时钟/分钟”单框整串编辑。拆分关闭时框内只显示时钟段（底层仍保留分钟段，
+    // 再次打开拆分时分钟位置不丢失）；拆分开启时显示完整 时钟/分钟 双段。
+    if ([key isEqualToString:@"TimeXY"] && [v isKindOfClass:[NSString class]]) {
+        BOOL splitOn = NO;
+        id ts = prefs[@"TimeSplit"];
+        if ([ts respondsToSelector:@selector(boolValue)]) splitOn = [ts boolValue];
+        if (!splitOn) {
+            NSArray<NSString *> *parts = [(NSString *)v componentsSeparatedByString:@"/"];
+            if (parts.count) return [self lt_trim:parts.firstObject];
+        }
+    }
     return v;
 }
 
@@ -409,22 +499,37 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         } else {
             [self lt_writePairValue:value forKey:key segment:pairSeg prefs:prefs];
         }
+    } else if ([key isEqualToString:@"TimeXY"]) {
+        // 178：拆分关闭时框内只有时钟段，写入时保留已存储的分钟段；拆分开启时整串覆盖。
+        BOOL splitOn = NO;
+        id ts = prefs[@"TimeSplit"];
+        if ([ts respondsToSelector:@selector(boolValue)]) splitOn = [ts boolValue];
+        NSString *newClock = [value isKindOfClass:[NSString class]] ? value : @"";
+        if (splitOn) {
+            [prefs setObject:newClock forKey:key];
+        } else {
+            NSString *oldRaw = [prefs[key] isKindOfClass:[NSString class]] ? prefs[key] : @"";
+            NSArray<NSString *> *oldParts = [oldRaw componentsSeparatedByString:@"/"];
+            if (oldParts.count >= 2) {
+                NSString *minute = [self lt_trim:oldParts[1]];
+                [prefs setObject:[NSString stringWithFormat:@"%@/%@", newClock, minute] forKey:key];
+            } else {
+                [prefs setObject:newClock forKey:key];
+            }
+        }
     } else {
         [prefs setObject:value forKey:key];
     }
 
-    // 时间1 拆分联动：打开开关 → 位置/字号/颜色/字体自动补双值；关闭 → 位置去掉 / 后面的分钟段
+    // 时间1 拆分联动：打开开关 → 位置/字号/颜色/字体自动补双值（仅当仍是单段时）。
+    // 178：关闭拆分时所有双段值（含 TimeXY 分钟位置）一律保留，仅隐藏分钟编辑项；
+    // 再次打开时用户之前为分钟设置的位置/字号/颜色/字体原样恢复，不再被重置为默认。
     if ([key isEqualToString:@"TimeSplit"]) {
         if ([value boolValue]) {
             [self linkSplitPairXY:prefs];
             [self linkSplitPairSame:prefs key:@"TimeSizeWeight"];
             [self linkSplitPairSame:prefs key:@"TimeColorHex"];
             [self linkSplitFont:prefs];
-        } else {
-            [self unlinkSplitPair:prefs key:@"TimeXY"];
-            // 174：字号/粗细、颜色已支持时钟/分钟独立，关闭拆分时保留双段（不砍分钟段），
-            // 仅隐藏分钟输入框；再次打开时用户为分钟设置的字号/颜色仍在。
-            // 173：TimeFont 同样保留双段，仅隐藏“选择字体（分钟）”入口。
         }
     }
 
@@ -488,14 +593,6 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     [prefs setObject:[NSString stringWithFormat:@"%@/%@", v, v] forKey:@"TimeFont"];
 }
 
-- (void)unlinkSplitPair:(NSMutableDictionary *)prefs key:(NSString *)key {
-    NSString *raw = [prefs objectForKey:key];
-    if (![raw isKindOfClass:[NSString class]] || !raw.length) return;
-    NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];
-    if (parts.count < 2) return;
-    [prefs setObject:parts.firstObject forKey:key];
-}
-
 #pragma mark - 字体库枚举 / 导入 / 选择
 
 // 枚举字体目录下全部 ttf/otf/ttc（按文件名排序）
@@ -526,7 +623,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     if (segment == -1) return raw;
     NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];
     if (segment == -2) {
-        // 合并选择器只展示主段（时钟/日期）；双段值由 lt_writeFontValue 保证相同
+        // 合并选择器只展示主段（时钟/日期）；双段值由 lt_writeSegmentValue 保证相同
         return parts.count ? [parts[0] stringByTrimmingCharactersInSet:
                               [NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
     }
@@ -537,9 +634,9 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     return @"";
 }
 
-// 写回某字体 key 的某一段。
+// 通用双段字符串写回（字体 / 颜色共用）。
 // segment：-1=整键覆盖；-2=合并双段，两段写相同值；>=0=只改指定段、保留其它段
-- (void)lt_writeFontValue:(NSString *)value forKey:(NSString *)key segment:(NSInteger)segment {
+- (void)lt_writeSegmentValue:(NSString *)value forKey:(NSString *)key segment:(NSInteger)segment {
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
     if (segment == -1) {
@@ -602,6 +699,92 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     }
 }
 
+#pragma mark - 颜色选择器（系统 UIColorPickerViewController，支持透明度）
+
+// 读取某颜色 key 某一段的原始字符串（“RRGGBB,alpha”）。
+// segment：-1=整键；-2=合并双段取第一段（日期/星期共用）；>=0=指定段，缺段回退第一段。
+- (NSString *)lt_colorSegmentRawForKey:(NSString *)key segment:(NSInteger)segment {
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
+    NSString *raw = [prefs[key] isKindOfClass:[NSString class]] ? prefs[key] : @"";
+    NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];
+    NSString *first = parts.count ? [parts[0] stringByTrimmingCharactersInSet:
+                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+    if (segment == -1) return raw;
+    if (segment == -2) return first;
+    if (segment < (NSInteger)parts.count)
+        return [parts[segment] stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return first;
+}
+
+// 给颜色按钮标题追加当前 “#RRGGBB · 透明度%”（每次 reload 从 plist 原始 label 重建，不重复追加）。
+- (void)lt_refreshColorButtonTitles {
+    for (PSSpecifier *spec in _specifiers) {
+        NSNumber *segNum = [spec propertyForKey:@"colorSegment"];
+        if (!segNum) continue;
+        NSString *key = [spec propertyForKey:@"key"];
+        if (!key.length) continue;
+        NSString *raw = [self lt_colorSegmentRawForKey:key segment:segNum.integerValue];
+        UIColor *c = LTColorFromSegmentString(raw);
+        CGFloat r = 0, g = 0, b = 0, a = 1;
+        [c getRed:&r green:&g blue:&b alpha:&a];
+        int ri = (int)lround(MAX(0.0, MIN(1.0, r)) * 255.0);
+        int gi = (int)lround(MAX(0.0, MIN(1.0, g)) * 255.0);
+        int bi = (int)lround(MAX(0.0, MIN(1.0, b)) * 255.0);
+        int ai = (int)lround(MAX(0.0, MIN(1.0, a)) * 100.0);
+        NSString *suffix = [NSString stringWithFormat:@"（#%02X%02X%02X · %d%%）", ri, gi, bi, ai];
+        NSString *base = [spec propertyForKey:@"label"] ?: @"颜色";
+        NSRange old = [base rangeOfString:@"（#"];
+        if (old.location != NSNotFound) base = [base substringToIndex:old.location];
+        [spec setProperty:[base stringByAppendingString:suffix] forKey:@"label"];
+    }
+}
+
+// 点击颜色行：弹出系统颜色选择器（色轮 / RGB / 吸管 / 透明度），点完成后写回对应段。
+- (void)lt_pickColor:(id)sender {
+    PSSpecifier *spec = [self lt_specifierFromSender:sender];
+    NSString *key = [spec propertyForKey:@"key"];
+    if (!key.length) return;
+    NSInteger segment = [[spec propertyForKey:@"colorSegment"] integerValue];
+    NSString *raw = [self lt_colorSegmentRawForKey:key segment:segment];
+
+    UIColorPickerViewController *picker = [[UIColorPickerViewController alloc] init];
+    picker.delegate = self;
+    picker.supportsAlpha = YES;
+    picker.selectedColor = LTColorFromSegmentString(raw);
+    picker.modalPresentationStyle = UIModalPresentationPageSheet;
+    self.lt_colorPicker = picker;
+    self.lt_colorKey = key;
+    self.lt_colorSegment = segment;
+
+    UIPopoverPresentationController *pop = picker.popoverPresentationController;
+    if (pop) {
+        UIView *anchor = nil;
+        if ([sender isKindOfClass:[UIView class]]) anchor = (UIView *)sender;
+        if (!anchor) {
+            NSIndexPath *ip = [self indexPathForSpecifier:spec];
+            if (ip) anchor = [self.table cellForRowAtIndexPath:ip];
+        }
+        pop.sourceView = anchor ?: self.view;
+        pop.sourceRect = anchor ? anchor.bounds : CGRectMake(0, 0, 1, 1);
+        pop.permittedArrowDirections = UIPopoverArrowDirectionAny;
+    }
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)viewController {
+    NSString *hexAlpha = LTHexAlphaStringFromColor(viewController.selectedColor);
+    NSString *key = self.lt_colorKey;
+    NSInteger segment = self.lt_colorSegment;
+    if (key.length) {
+        [self lt_writeSegmentValue:hexAlpha forKey:key segment:segment];
+        [self lt_postChanged];
+        [self reloadSpecifiers];
+    }
+    self.lt_colorPicker = nil;
+    self.lt_colorKey = nil;
+}
+
 // 从 action sender（PSSpecifier 或 PSButtonCell）解析出 specifier
 - (PSSpecifier *)lt_specifierFromSender:(id)sender {
     if ([sender isKindOfClass:[PSSpecifier class]]) return sender;
@@ -634,7 +817,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     [ac addAction:[UIAlertAction actionWithTitle:@"系统默认字体"
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *a) {
-        [self lt_writeFontValue:@"" forKey:key segment:seg];
+        [self lt_writeSegmentValue:@"" forKey:key segment:seg];
         [self lt_postChanged];
         [self reloadSpecifiers];
     }]];
@@ -644,7 +827,7 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         [ac addAction:[UIAlertAction actionWithTitle:title
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
-            [self lt_writeFontValue:name forKey:key segment:seg];
+            [self lt_writeSegmentValue:name forKey:key segment:seg];
             [self lt_postChanged];
             [self reloadSpecifiers];
         }]];

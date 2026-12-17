@@ -9,7 +9,7 @@
 		<key>detail</key><string>LockTimePrefsRootListController</string>
 		<key>icon</key><string>icon</string>
 		<key>isController</key><true/>
-		<key>label</key><string>锁屏时间</string>
+		<key>label</key><string>漾 时</string>
 	</dict>
 </dict>
 </plist>

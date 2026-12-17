@@ -91,24 +91,28 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>TimeColorHex</string>
-			<key>pairSegment</key>
+			<key>colorSegment</key>
 			<integer>0</integer>
 			<key>label</key>
 			<string>颜色,透明度（时钟）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>TimeColorHex</string>
-			<key>pairSegment</key>
+			<key>colorSegment</key>
 			<integer>1</integer>
 			<key>label</key>
 			<string>颜色,透明度（分钟）</string>
@@ -246,15 +250,19 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>key</key>
 			<string>BTColorHex</string>
+			<key>colorSegment</key>
+			<integer>-1</integer>
 			<key>label</key>
-			<string>颜色（十六进制）</string>
+			<string>颜色,透明度</string>
 			<key>default</key>
-			<string>FFFFFF</string>
+			<string>FFFFFF,100</string>
 			<key>placeholder</key>
-			<string>FFFFFF</string>
+			<string>FFFFFF,100</string>
 		</dict>
 
 		<dict>
@@ -327,11 +335,15 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>default</key>
 			<string>FFFFFF,100/FFFFFF,100</string>
 			<key>key</key>
 			<string>DateColorHex</string>
+			<key>colorSegment</key>
+			<integer>-2</integer>
 			<key>label</key>
 			<string>颜色,透明度（日期/星期）</string>
 		</dict>
@@ -388,11 +400,15 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>LunarColorHex</string>
+			<key>colorSegment</key>
+			<integer>-1</integer>
 			<key>label</key>
 			<string>农历颜色,透明度</string>
 		</dict>
@@ -449,11 +465,15 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSEditTextCell</string>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickColor:</string>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>CustomColorHex</string>
+			<key>colorSegment</key>
+			<integer>-1</integer>
 			<key>label</key>
 			<string>颜色,透明度</string>
 		</dict>
@@ -535,6 +555,6 @@
 		</dict>
 	</array>
 	<key>title</key>
-	<string>锁屏时间</string>
+	<string>漾 时</string>
 </dict>
 </plist>

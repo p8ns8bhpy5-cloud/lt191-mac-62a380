@@ -1278,6 +1278,15 @@ static UIWindow *bestDisplayWindow(void) {
 }
 
 // ===================== 文本刷新 =====================
+// 178 省电：文本未变化时跳过 UILabel setText，避免静止锁屏每 0.12s 触发无谓的布局/重绘。
+// 样式（字体/颜色/字号）变化走 applyStyles 主动 setNeedsDisplay，不依赖这里的文本赋值。
+static inline void LTSetTextIfChanged(UILabel *label, NSString *newText) {
+    if (!label) return;
+    NSString *cur = label.text;
+    if ((cur.length == 0 && newText.length == 0) || [cur isEqualToString:newText]) return;
+    label.text = newText;
+}
+
 static void refreshTexts(void) {
     if (gTimeActive == 0) restoreNativeTime();   // 时间1 关闭：每次刷新兜底恢复原生时间
     if (gHourLabel) {
@@ -1290,17 +1299,24 @@ static void refreshTexts(void) {
             // 177：compact 横排期间也不合并文本——由 LTAlt 引擎驱动分钟 label 滑到时钟后、
             // 冒号 label 淡入、两个 label 各自等比缩小；这里始终保持 HH / mm 双文本。
             gHourLabel.hidden = NO;
-            gHourLabel.text = ltHourString();
-            if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
+            LTSetTextIfChanged(gHourLabel, ltHourString());
+            if (gMinuteLabel) {
+                gMinuteLabel.hidden = NO;
+                LTSetTextIfChanged(gMinuteLabel, ltMinuteString());
+            }
         } else {
             // 时间1 合并（普通字体）或 时间2（axs66 可变字体）：完整时间（带冒号），分钟标签隐藏
             gHourLabel.hidden = NO;
-            gHourLabel.text = ltTimeString();
-            // 仅时间2走 CoreText 自绘通道；时间1清空 btText 以回退 UILabel 原生绘制
-            if (gTimeActive == 2 && [gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-                ((BTTimeLabel *)gHourLabel).btText = gHourLabel.text;
-            } else if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-                ((BTTimeLabel *)gHourLabel).btText = nil;
+            LTSetTextIfChanged(gHourLabel, ltTimeString());
+            // 仅时间2走 CoreText 自绘通道；时间1清空 btText 以回退 UILabel 原生绘制。
+            // 178：btText 相同不重复 setNeedsDisplay（静止锁屏避免每秒 8 次 CoreText 重排重绘，省电）。
+            if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+                BTTimeLabel *btl = (BTTimeLabel *)gHourLabel;
+                if (gTimeActive == 2) {
+                    if (![btl.btText isEqualToString:gHourLabel.text]) btl.btText = gHourLabel.text;
+                } else if (btl.btText.length) {
+                    btl.btText = nil;
+                }
             }
             if (gMinuteLabel) gMinuteLabel.hidden = YES;
         }
@@ -1311,8 +1327,8 @@ static void refreshTexts(void) {
         if (gWeekLabel) gWeekLabel.hidden = YES;
         if (gLunarLabel) gLunarLabel.hidden = YES;
     }
-    if (gDateLabel) gDateLabel.text = ltDateString(gDateWeekEnglish, gDateCompact);
-    if (gWeekLabel) gWeekLabel.text = ltWeekdayString(gWeekPrefix, gDateWeekEnglish);
+    if (gDateLabel) LTSetTextIfChanged(gDateLabel, ltDateString(gDateWeekEnglish, gDateCompact));
+    if (gWeekLabel) LTSetTextIfChanged(gWeekLabel, ltWeekdayString(gWeekPrefix, gDateWeekEnglish));
     // 农历：仅在日期组总开关 + 农历子开关都开启时显示；按“天”缓存，跨天自动重算
     if (gLunarLabel) {
         if (gDateWeekEnabled && gLunarEnabled) {
@@ -1322,7 +1338,7 @@ static void refreshTexts(void) {
                 gCachedLunarDay = dc.day;
                 gCachedLunarText = ltLunarCarrierDateString() ?: @"";
             }
-            gLunarLabel.text = gCachedLunarText;
+            LTSetTextIfChanged(gLunarLabel, gCachedLunarText);
             gLunarLabel.hidden = (gCachedLunarText.length == 0);
         } else {
             gLunarLabel.hidden = YES;
@@ -1334,12 +1350,12 @@ static void refreshTexts(void) {
     // 175：时间1 compact 横排同理（独立引擎，时间2 未激活时内部直接 return）
     LTAltReapplyDateWeek();
     if (gCustomLabel) {
-        gCustomLabel.text = gCustomText;
+        LTSetTextIfChanged(gCustomLabel, gCustomText);
         gCustomLabel.hidden = (gCustomText.length == 0);
     }
     // 大封面避让到 compact 横排时，隐藏时间标尺跟随当前时间（跨分钟不脱节）
     if (gAltTimeLabel && (gAltTarget == 1 || gAltAnimating) && gHourLabel) {
-        gAltTimeLabel.text = gHourLabel.text;
+        LTSetTextIfChanged(gAltTimeLabel, gHourLabel.text);
     }
 }
 
