@@ -821,7 +821,11 @@ static const CGFloat  kBTCompactTimeSize = 17.0; // 时间标尺字号（测宽/
 // 153 正常路径：时间与日期的间距（iOS27 风格，不挨着），按日期字号比例并 clamp
 static const CGFloat  kBTCompactGapTDRatio = 0.72; // 时间-日期 gap = 日期字号 × 0.72（18pt→13pt）
 static const CGFloat  kBTCompactGapTDMin = 10.0;   // 时间-日期 gap 下限
-static const CGFloat  kBTCompactGapDWDefault = 6.0; // 日期-星期原始间距异常时的默认值
+// 169：compact 横排里日期与星期是同一组（iOS27 “Dec 16 Wed.” 约一个空格），固定紧凑间距，
+// 不再沿用用户在正常锁屏设置的远距离——无论星期被调多远，切大封面都拉回日期后面。
+static const CGFloat  kBTCompactGapDWRatio = 0.36; // 日期-星期 gap = 日期字号 × 0.36（18pt→6.5pt）
+static const CGFloat  kBTCompactGapDWMin = 4.0;    // 日期-星期 gap 下限（字号很小也不贴死）
+static const CGFloat  kBTCompactGapDWMax = 10.0;  // 日期-星期 gap 上限（字号很大也不松散）
 
 // ===== v37：音乐大封面/长看展开的多信号确定性检测（真机 BigTime(8).log 驱动）=====
 // v36 教训：点音乐封面在 iOS17 走“锁屏内联长看/远程场景宿主”，并不出现 CSFullscreenNotificationView；
@@ -3660,13 +3664,17 @@ static void BTAltMeasureGeometry(void) {
         CGFloat wT = w100 * gAltSEnd;
         if (wT <= 1.0) wT = dateSize * 2.6;
 
-        // 时间-日期 gap：iOS27 风格“不挨着”，按日期字号比例并 clamp；
-        // 日期-星期 gap：优先沿用用户原始边缘间距（星期左缘 - 日期右缘 gDateX），异常时用默认值
+        // 时间-日期 gap：iOS27 风格“不挨着”，按日期字号比例并 clamp。
         CGFloat gapTD = MAX(kBTCompactGapTDMin, dateSize * kBTCompactGapTDRatio);
-        CGFloat weekLeft = gWeekX - wW / 2.0;
-        CGFloat gapDW = weekLeft - gDateX;
-        if (gapDW < 2.0) gapDW = kBTCompactGapDWDefault;
-        gapDW = MAX(2.0, MIN(40.0, gapDW));
+        // 169：日期-星期 gap 固定为同一组的紧凑间距，不再沿用用户在正常锁屏设置的原始远距离。
+        // 原始边缘间距仅用于诊断：星期左缘(gWeekX-wW/2) - 日期右缘(gDateX)；无论它多大/多小，
+        // compact 横排都统一到 gapDW（远则拉近、重叠/过近则推开），退出 compact 仍滑回用户原位。
+        CGFloat origGapDW = (gWeekX - wW / 2.0) - gDateX;
+        CGFloat gapDW = MAX(kBTCompactGapDWMin,
+                            MIN(kBTCompactGapDWMax, dateSize * kBTCompactGapDWRatio));
+        writeLog([NSString stringWithFormat:
+            @"[ALT-LAYOUT] compact 日期-星期 gap 原始=%.1f → 紧凑=%.1f (dateSize=%.1f weekSize=%.1f wD=%.1f wW=%.1f gDateX=%.1f gWeekX=%.1f)",
+            origGapDW, gapDW, dateSize, weekSize, wD, wW, gDateX, gWeekX]);
 
         // 整排水平居中：[时间][gapTD][日期][gapDW][星期]
         CGFloat totalW = wT + gapTD + wD + gapDW + wW;
