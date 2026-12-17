@@ -824,8 +824,8 @@ static const CGFloat  kBTCompactGapTDRatio = 0.90; // 时间-日期 gap = 日期
 static const CGFloat  kBTCompactGapTDMin = 12.0;   // 时间-日期 gap 下限
 // 170：compact 横排里日期与星期是同一组（iOS27 “Dec 16 Wed.”），固定紧凑间距，
 // 不沿用用户在正常锁屏设置的远距离——无论星期被调多远，切大封面都拉回日期后面。
-// 169 先用 6.5pt（字号×0.36），真机反馈仍偏宽，170 按用户要求压到 2pt 试效果。
-static const CGFloat  kBTCompactGapDW = 2.0;       // 日期-星期紧凑间距（pt，视觉文本间距）
+// 169 先用 6.5pt（字号×0.36），170 压到 2pt，真机仍觉远，172 按用户要求压到 0.5pt。
+static const CGFloat  kBTCompactGapDW = 0.5;       // 日期-星期紧凑间距（pt，文本排版边缘间距）
 
 // ===== v37：音乐大封面/长看展开的多信号确定性检测（真机 BigTime(8).log 驱动）=====
 // v36 教训：点音乐封面在 iOS17 走“锁屏内联长看/远程场景宿主”，并不出现 CSFullscreenNotificationView；
