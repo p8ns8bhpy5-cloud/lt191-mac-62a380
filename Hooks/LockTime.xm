@@ -963,15 +963,18 @@ static void *kWidgetOriginalFrameKey = &kWidgetOriginalFrameKey;
 static NSHashTable<UIView *> *gTrackedWidgets = nil;
 
 // ===================== 原生锁头图标（LOCKGlyph）位置 / 缩放状态 =====================
-// 只保留系统原样 + 位置(X,Y) + 缩放：面板合并项 LockXY = “X,Y”，0,0 表示沿用系统原位，填非 0 才移动；
-// LockScale=1 不缩放（<1 缩小，>1 放大）。位移经 transform 平移实现，不主动改写 center。
+// 面板合并项 LockXY = “X,Y”，语义为“相对系统原生位置的偏移量(pt)”：0,0 沿用原位，
+// 如 0,18 表示整体下移 18pt；LockScale=1 不缩放（<1 缩小，>1 放大）。
+// 位移/缩放一律叠加在 view.transform 上，不主动改写 center、不做窗口坐标转换：
+// 系统每次 layoutSubviews 按约束把 center 复位也不影响 transform 偏移；解锁时父容器上滑/淡出
+// 会自然带着锁头从自定义位置一起飞走，不会先跳回原生位置。
 static CGFloat gLockX = 0;
 static CGFloat gLockY = 0;
 static CGFloat gLockScale = 1.0;
-// 解锁动画锁定期：setLocked:NO 瞬间把锁头还原到系统原位，让系统飞散动画从原位开始，
-// 避免大 X/Y 偏移把动画起点带到屏幕边缘导致锁头飞出屏幕消失；期间暂停套用位置。
-static BOOL gLockUnlockAnimLockout = NO;
+// 解锁信号诊断：记录最近一次解锁时间戳，供解锁瞬间坐标日志关联（不参与任何还原逻辑）。
+static NSTimeInterval gLockUnlockSignalAt = 0;
 static NSInteger gLockDiagCount = 0;
+static NSInteger gLockUnlockDiagCount = 0;
 static NSHashTable<UIView *> *gTrackedLocks = nil;
 
 // ===================== 文本特征识别 =====================
@@ -1690,7 +1693,6 @@ static void applyWidgetOffset(UIView *v) {
 // ===================== 原生锁头图标（LOCKGlyph）位置 / 缩放 =====================
 static void *kLockOriginalCenterKey = &kLockOriginalCenterKey;
 static void *kLockOriginalTransformKey = &kLockOriginalTransformKey;
-static void *kLockOriginalFrameKey = &kLockOriginalFrameKey;
 
 // 锁头视图识别：真机日志（BigTime(5).log）实证 iOS17 真实类为 SBUIProudLockIconView；
 // 其余为候选兜底。排除锁屏大容器 / 控制器。
@@ -1703,7 +1705,7 @@ static BOOL isLockGlyphClass(UIView *v) {
     return NO;
 }
 
-// 仅在视图已挂载、尺寸合法时缓存原始 center / transform / frame；动画早期零尺寸不缓存，避免污染基准。
+// 仅在视图已挂载、尺寸合法时缓存原始 center / transform；动画早期零尺寸不缓存，避免污染基准。
 static void lockOriginalState(UIView *v) {
     if (!v.window || v.bounds.size.width < 1 || v.bounds.size.height < 1) return;
     if (!objc_getAssociatedObject(v, kLockOriginalCenterKey)) {
@@ -1711,8 +1713,6 @@ static void lockOriginalState(UIView *v) {
                                  [NSValue valueWithCGPoint:v.center], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(v, kLockOriginalTransformKey,
                                  [NSValue valueWithCGAffineTransform:v.transform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(v, kLockOriginalFrameKey,
-                                 [NSValue valueWithCGRect:v.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 
@@ -1724,55 +1724,60 @@ static void restoreLockGlyph(UIView *v) {
     v.hidden = NO;
 }
 
-// 套用锁头位置 / 缩放：LockXY 各分量为 0 表示该轴沿用系统原位；缩放默认 1 不变形。
-// 位移走 transform 平移，不 hook setFrame:/setCenter:，不沿父链回溯隐藏；基准全部来自已缓存的系统锁头原始 center / frame / transform。
+// 套用锁头位置 / 缩放：LockXY 为相对原生 center 的偏移(pt)，LockScale 为缩放倍数。
+// 只写 transform（平移 + 缩放），不写 center、不做 convertPoint：
+//  1) 系统 layoutSubviews 按约束重置 center 时，transform 偏移仍在，视觉位置稳定；
+//  2) 解锁时父容器（CSCoverSheetView / SBCoverSheetPositionView）上滑淡出，锁头作为子视图
+//     从自定义位置跟随动画，不会被我们先 restore 回原生位置而产生“跳回”；
+//  3) 不做 window→superview 转换，避免父容器动画期间坐标系每帧变化导致 target 抖动 / 飞走。
 static void applyLockGlyph(UIView *v) {
     if (!prefEnabled()) { restoreLockGlyph(v); return; }
     if (!isLockGlyphClass(v)) return;
-    // 解锁动画期间暂停位置/缩放套用，保持系统原位，飞散动画从原位开始
-    if (gLockUnlockAnimLockout) return;
     lockOriginalState(v);
 
     if (!gTrackedLocks) gTrackedLocks = [NSHashTable weakObjectsHashTable];
     [gTrackedLocks addObject:v];
 
     NSValue *cc = objc_getAssociatedObject(v, kLockOriginalCenterKey);
-    NSValue *fc = objc_getAssociatedObject(v, kLockOriginalFrameKey);
-    if (![cc isKindOfClass:[NSValue class]] || ![fc isKindOfClass:[NSValue class]]) return; // 基准尚未就绪
-    CGPoint origCenter = cc.CGPointValue;
-    CGRect origFrame = fc.CGRectValue;
     NSValue *tc = objc_getAssociatedObject(v, kLockOriginalTransformKey);
+    if (![cc isKindOfClass:[NSValue class]]) return; // 基准尚未就绪
+    CGPoint origCenter = cc.CGPointValue;
     CGAffineTransform origTransform = tc ? tc.CGAffineTransformValue : CGAffineTransformIdentity;
 
-    BOOL moveX = (gLockX != 0);
-    BOOL moveY = (gLockY != 0);
+    CGFloat s = gLockScale;
+    if (s <= 0) s = 1.0;
+    CGFloat dx = gLockX, dy = gLockY;
 
-    // 配置坐标按锁头自己所在窗口（SBCoverSheetWindow）坐标系给出，转换到锁头 superview 坐标系；
-    // 不能用 bestDisplayWindow（可能取到另一窗口，跨窗口转换会把 center 算到屏幕外）。
-    UIWindow *win = v.window;
-    CGFloat targetX = moveX ? gLockX : origCenter.x;
-    CGFloat targetY = moveY ? gLockY + origFrame.size.height / 2.0 : origCenter.y;
-    CGPoint target = CGPointMake(targetX, targetY);
-    if (win && v.superview) target = [v.superview convertPoint:target fromView:win];
+    // 组合顺序：原生 transform × 平移(dx,dy) × 缩放(s)。平移在缩放之后作用，偏移量不被缩放。
+    CGAffineTransform target = origTransform;
+    target = CGAffineTransformTranslate(target, dx, dy);
+    target = CGAffineTransformScale(target, s, s);
 
-    // 系统原样显示，套用缩放 + 位置（v48 恢复：直接移动 center，transform 只做缩放）
-    v.hidden = NO;
-    v.transform = CGAffineTransformScale(origTransform, gLockScale, gLockScale);
-    if (moveX || moveY) v.center = target;
+    // 解锁后 2.5s 内的 layout 序列也记录（每次解锁最多 40 条），用于确认系统是否在动画中改写 center/transform。
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL nearUnlock = (gLockUnlockSignalAt > 0 && (now - gLockUnlockSignalAt) < 2.5);
+    BOOL logThis = (gLockDiagCount < 12) || (nearUnlock && gLockUnlockDiagCount < 40);
 
-    if (gLockDiagCount < 10) {
-        gLockDiagCount++;
-        // 打印子视图类名（iOS17 锁头内部结构实证：确认是否有 CA 包视图 / UIImageView，用于锁头替换方案）
+    // 记录系统 layout 后的当前值（我们套用之前），便于对比系统是否复位。
+    if (logThis) {
+        if (gLockDiagCount < 12) gLockDiagCount++;
+        else gLockUnlockDiagCount++;
         NSMutableString *subs = [NSMutableString string];
         for (UIView *sv in v.subviews) {
             [subs appendFormat:@" %@(%@)", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame)];
         }
         writeLog([NSString stringWithFormat:
-            @"[LOCK-DIAG] %@ scale=%.2f origCenter=%@ center=%@ target=%@ frame=%@ subviews=%lu subs=%@ path=%@",
-            NSStringFromClass([v class]), gLockScale,
+            @"[LOCK-DIAG] %@ scale=%.2f off=(%.1f,%.1f) origCenter=%@ sysCenter=%@ sysTf=%@ targetTf=%@ frame=%@ subviews=%lu subs=%@ path=%@",
+            NSStringFromClass([v class]), s, dx, dy,
             NSStringFromCGPoint(origCenter), NSStringFromCGPoint(v.center),
-            NSStringFromCGPoint(target),
+            NSStringFromCGAffineTransform(v.transform), NSStringFromCGAffineTransform(target),
             NSStringFromCGRect(v.frame), (unsigned long)v.subviews.count, subs, viewPath(v)]);
+    }
+
+    v.hidden = NO;
+    // 幂等：目标 transform 与当前一致就不重复设置，避免高频 layout 触发无谓的布局 / 动画。
+    if (!CGAffineTransformEqualToTransform(v.transform, target)) {
+        v.transform = target;
     }
 }
 
@@ -5587,23 +5592,52 @@ static BOOL gDateRestoring = NO;
 }
 %end
 
-// ===================== hook：锁屏解锁状态（修复大 X/Y 偏移解锁飞走） =====================
-// iOS17 SpringBoard 私有类 SBLockScreenManager 的 setLocked: 在解锁/锁定瞬间调用。
-// 解锁（locked=NO）：系统随后播放锁头飞散动画。进入约 1.2s 锁定期并把锁头还原到系统原位
-// （期间 layout/sweep 不再套用位置），让飞散动画从原位开始。重新锁定（locked=YES）立即解除锁定期。
-// （v52 恢复 v48：已移除 SBUIProudLockIconView setAlpha: 兜底通道，锁头位置恢复 center 移动）
+// ===================== hook：锁屏解锁信号（仅诊断，不再主动还原锁头） =====================
+// 历史方案在 setLocked:NO 时立即 restoreLockGlyph 回原生 center/transform 并 lockout 1.2s，
+// 这正是“解锁瞬间锁头跳回原生位置”的直接来源；且 iOS17 私有头 SBLockScreenManager 已无
+// setLocked:（Theos 自带头同样没有），该 hook 疑似旧 iOS 遗留、运行时不触发。新方案锁头位移/
+// 缩放只走 transform，解锁时保持自定义偏移跟随父容器动画，不再 restore。这里保留信号诊断，
+// 并额外 hook iOS17 确定存在的 setUIUnlocking:，用于确认真实解锁时机与锁头坐标变化。
 %hook SBLockScreenManager
 - (void)setLocked:(BOOL)locked {
     %orig;
+    gLockUnlockSignalAt = [NSDate timeIntervalSinceReferenceDate];
+    gLockUnlockDiagCount = 0;
+    writeLog([NSString stringWithFormat:@"[LOCK-UNLOCK] SBLockScreenManager setLocked=%d tracked=%lu",
+             locked, (unsigned long)gTrackedLocks.count]);
     if (!locked) {
-        gLockUnlockAnimLockout = YES;
-        for (UIView *v in gTrackedLocks) restoreLockGlyph(v);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            gLockUnlockAnimLockout = NO;
-        });
-    } else {
-        gLockUnlockAnimLockout = NO;
+        for (UIView *v in gTrackedLocks) {
+            CALayer *pl = v.layer.presentationLayer;
+            writeLog([NSString stringWithFormat:
+                @"[LOCK-UNLOCK]   glyph %@ center=%@ tf=%@ presPos=%@ presTf=%@ super=%@ superFrame=%@",
+                NSStringFromClass([v class]), NSStringFromCGPoint(v.center),
+                NSStringFromCGAffineTransform(v.transform),
+                NSStringFromCGPoint(pl ? pl.position : v.layer.position),
+                NSStringFromCGAffineTransform(pl ? pl.affineTransform : v.transform),
+                NSStringFromClass([v.superview class]), NSStringFromCGRect(v.superview.frame)]);
+        }
+        // 解锁动画第一帧前立即把偏移 transform 就位，避免首帧闪回原生位置
+        for (UIView *v in gTrackedLocks) applyLockGlyph(v);
+    }
+}
+- (void)setUIUnlocking:(BOOL)unlocking {
+    %orig;
+    if (unlocking) {
+        gLockUnlockSignalAt = [NSDate timeIntervalSinceReferenceDate];
+        gLockUnlockDiagCount = 0;
+        writeLog([NSString stringWithFormat:@"[LOCK-UNLOCK] SBLockScreenManager setUIUnlocking=YES tracked=%lu",
+                 (unsigned long)gTrackedLocks.count]);
+        for (UIView *v in gTrackedLocks) {
+            CALayer *pl = v.layer.presentationLayer;
+            writeLog([NSString stringWithFormat:
+                @"[LOCK-UNLOCK]   glyph %@ center=%@ tf=%@ presPos=%@ presTf=%@ super=%@ superFrame=%@",
+                NSStringFromClass([v class]), NSStringFromCGPoint(v.center),
+                NSStringFromCGAffineTransform(v.transform),
+                NSStringFromCGPoint(pl ? pl.position : v.layer.position),
+                NSStringFromCGAffineTransform(pl ? pl.affineTransform : v.transform),
+                NSStringFromClass([v.superview class]), NSStringFromCGRect(v.superview.frame)]);
+        }
+        for (UIView *v in gTrackedLocks) applyLockGlyph(v);
     }
 }
 %end

@@ -413,6 +413,8 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>功能设置</string>
+			<key>footerText</key>
+			<string>锁头位置为相对系统原位的偏移量(X,Y)，单位 pt，0,0 为默认；如 0,18 表示整体下移 18pt。锁头缩放 1.0 为原始大小。解锁时锁头会保持当前位置跟随动画自然消失，不会跳回顶部。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -432,7 +434,7 @@
 			<key>key</key>
 			<string>LockXY</string>
 			<key>label</key>
-			<string>锁头位置(X,Y)</string>
+			<string>锁头位置偏移(X,Y)</string>
 		</dict>
 		<dict>
 			<key>cell</key>
