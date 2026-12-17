@@ -11,6 +11,8 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>总开关</string>
+			<key>footerText</key>
+			<string>锁屏时间自定义</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -27,9 +29,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>时间1</string>
+			<string>时间 壹</string>
 			<key>footerText</key>
-			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。开启「拆分时钟与分钟」后，时钟与分钟的字号、粗细、颜色、字体都可分别设置（分钟项仅在拆分开启时显示）；位置仍按“时钟X,Y/分钟X,Y”分别填写。字体均从底部「字体库」选择。开启「音乐/通知遮挡时切换小时间横排」后，音乐大封面展开、或通知/音乐卡上移遮挡时间时，时间会缩到顶部与日期、星期排成一行（iOS27 风格），卡片收起或消失后自动恢复；拆分时钟与分钟时会临时合并为完整时间。</string>
+			<string>与时间 贰 互斥，同时只启用一个；都关闭则恢复系统原生时间。开启拆分后，时钟与分钟的位置、字号、粗细、颜色、字体可分别设置（分钟项仅拆分时显示）。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -39,7 +41,7 @@
 			<key>key</key>
 			<string>Time1Enabled</string>
 			<key>label</key>
-			<string>启用时间1</string>
+			<string>启用时间 壹</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -157,16 +159,16 @@
 			<key>key</key>
 			<string>Time1Compact</string>
 			<key>label</key>
-			<string>音乐/通知遮挡时切换小时间横排</string>
+			<string>音乐/通知遮挡时紧凑横排</string>
 		</dict>
 
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>时间2 · 大时间拉长</string>
+			<string>时间 贰 · 大时间拉长</string>
 			<key>footerText</key>
-			<string>通知/音乐出现时的挤压回缩已默认开启，无需设置；大封面展开时自动缩为顶部紧凑横排。</string>
+			<string>通知或音乐卡片出现时自动回缩；大封面展开时自动缩为顶部紧凑横排。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -176,7 +178,7 @@
 			<key>key</key>
 			<string>Time2Enabled</string>
 			<key>label</key>
-			<string>启用时间2</string>
+			<string>启用时间 贰</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -271,7 +273,7 @@
 			<key>label</key>
 			<string>日期与星期</string>
 			<key>footerText</key>
-			<string>日期与星期共用同一个字体，可在底部「字体库」统一导入；位置、字号、粗细、颜色仍可分别设置。关闭本开关后，时间2大封面缩为紧凑横排时只显示居中时间。大封面紧凑横排时，日期与星期会自动靠成一组（固定小间距），不受这里设置的远距离影响；退出大封面后恢复你设置的位置。</string>
+			<string>日期与星期共用字体；位置、字号、粗细、颜色可分别设置。紧凑横排时自动靠成一组，退出后恢复原位置。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -357,7 +359,7 @@
 			<key>fontSegment</key>
 			<integer>-2</integer>
 			<key>label</key>
-			<string>选择字体（日期/星期共用）</string>
+			<string>选择字体（日期/星期）</string>
 		</dict>
 
 		<dict>
@@ -366,7 +368,7 @@
 			<key>label</key>
 			<string>农历</string>
 			<key>footerText</key>
-			<string>农历并入日期日历，使用独立位置/字号/颜色；字体在底部「字体库」统一导入。</string>
+			<string>独立的位置、字号、粗细与颜色；字体在底部字体库选择。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -386,7 +388,7 @@
 			<key>key</key>
 			<string>LunarXY</string>
 			<key>label</key>
-			<string>农历位置 X,Y</string>
+			<string>位置</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -396,7 +398,7 @@
 			<key>key</key>
 			<string>LunarSizeWeight</string>
 			<key>label</key>
-			<string>农历字号,粗细</string>
+			<string>字号,粗细</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -410,7 +412,7 @@
 			<key>colorSegment</key>
 			<integer>-1</integer>
 			<key>label</key>
-			<string>农历颜色,透明度</string>
+			<string>颜色,透明度</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -422,7 +424,7 @@
 			<key>fontSegment</key>
 			<integer>-1</integer>
 			<key>label</key>
-			<string>选择农历字体</string>
+			<string>选择字体</string>
 		</dict>
 
 		<dict>
@@ -431,7 +433,7 @@
 			<key>label</key>
 			<string>自定义文本</string>
 			<key>footerText</key>
-			<string>留空则不显示；字体在底部「字体库」统一导入。</string>
+			<string>留空则不显示；字体在底部字体库选择。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -487,7 +489,7 @@
 			<key>fontSegment</key>
 			<integer>-1</integer>
 			<key>label</key>
-			<string>选择自定义字体</string>
+			<string>选择字体</string>
 		</dict>
 
 		<dict>
@@ -496,7 +498,7 @@
 			<key>label</key>
 			<string>功能设置</string>
 			<key>footerText</key>
-			<string>锁头位置为相对系统原位的偏移量(X,Y)，单位 pt，0,0 为默认；如 0,18 表示整体下移 18pt。锁头缩放 1.0 为原始大小。解锁时锁头会保持当前位置跟随动画自然消失，不会跳回顶部。</string>
+			<string>锁头位置为相对系统原位的偏移（X,Y），单位 pt，0,0 为默认；缩放 1.0 为原始大小。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -506,7 +508,7 @@
 			<key>key</key>
 			<string>WidgetOffset</string>
 			<key>label</key>
-			<string>小组件垂直偏移(pt)</string>
+			<string>小组件垂直偏移（pt）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -516,7 +518,7 @@
 			<key>key</key>
 			<string>LockXY</string>
 			<key>label</key>
-			<string>锁头位置偏移(X,Y)</string>
+			<string>锁头位置偏移（X,Y）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -526,14 +528,14 @@
 			<key>key</key>
 			<string>LockScale</string>
 			<key>label</key>
-			<string>锁头缩放(倍)</string>
+			<string>锁头缩放（倍）</string>
 		</dict>
 
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>所有字体统一从本字体库选择。也可用 Filza 直接把 ttf/otf/ttc 放入目录后点“刷新字体列表”：/var/mobile/LockTime/Fonts</string>
+			<string>所有字体统一在此选择；也可用 Filza 把 ttf/otf/ttc 放入 /var/mobile/LockTime/Fonts 后刷新。</string>
 			<key>label</key>
 			<string>字体库</string>
 		</dict>
@@ -543,7 +545,7 @@
 			<key>action</key>
 			<string>lt_importFont:</string>
 			<key>label</key>
-			<string>导入字体到字体库（文件 App）</string>
+			<string>导入字体（文件 App）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
