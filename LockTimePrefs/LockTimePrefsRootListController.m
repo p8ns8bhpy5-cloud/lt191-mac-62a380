@@ -373,7 +373,21 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
     id v = prefs[key];
     if (v == nil) v = [specifier propertyForKey:@"default"];
+    // 174：双段输入框（字号/粗细、颜色）按 pairSegment 返回对应段；
+    // 缺段（旧单段配置/未拆分）回退第一段（时钟），保证分钟框在首次拆分前也有合理显示。
+    id segProp = [specifier propertyForKey:@"pairSegment"];
+    if (segProp && [v isKindOfClass:[NSString class]]) {
+        NSInteger seg = [segProp integerValue];
+        NSArray<NSString *> *parts = [(NSString *)v componentsSeparatedByString:@"/"];
+        if (seg >= 0 && seg < (NSInteger)parts.count) return [self lt_trim:parts[seg]];
+        if (parts.count) return [self lt_trim:parts.firstObject];
+        return @"";
+    }
     return v;
+}
+
+- (NSString *)lt_trim:(NSString *)s {
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
@@ -381,9 +395,24 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
 
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
-    [prefs setObject:value forKey:key];
 
-    // 时间1 拆分联动：打开开关 → 位置/字号/颜色/字体自动补双值；关闭 → 去掉 / 后面的分钟段
+    // 174：双段输入框（字号/粗细、颜色）按 pairSegment 只写对应段，保留另一段；
+    // 若当前仍是单段（从未拆分），编辑时钟段直接整键覆盖为单段，避免产生空尾斜杠。
+    id segProp = [specifier propertyForKey:@"pairSegment"];
+    NSInteger pairSeg = segProp ? [segProp integerValue] : -1;
+    if (pairSeg >= 0) {
+        NSString *raw = [prefs[key] isKindOfClass:[NSString class]] ? prefs[key] : @"";
+        BOOL hasPair = ([raw componentsSeparatedByString:@"/"].count >= 2);
+        if (pairSeg == 0 && !hasPair) {
+            [prefs setObject:value ?: @"" forKey:key];
+        } else {
+            [self lt_writePairValue:value forKey:key segment:pairSeg prefs:prefs];
+        }
+    } else {
+        [prefs setObject:value forKey:key];
+    }
+
+    // 时间1 拆分联动：打开开关 → 位置/字号/颜色/字体自动补双值；关闭 → 位置去掉 / 后面的分钟段
     if ([key isEqualToString:@"TimeSplit"]) {
         if ([value boolValue]) {
             [self linkSplitPairXY:prefs];
@@ -392,10 +421,9 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
             [self linkSplitFont:prefs];
         } else {
             [self unlinkSplitPair:prefs key:@"TimeXY"];
-            [self unlinkSplitPair:prefs key:@"TimeSizeWeight"];
-            [self unlinkSplitPair:prefs key:@"TimeColorHex"];
-            // 173：TimeFont 时钟/分钟已独立，关闭拆分时保留双段（不砍分钟字体），仅隐藏“选择字体（分钟）”入口；
-            // 再次打开拆分时 linkSplitFont 见已是双段会直接保留用户为分钟选过的字体。
+            // 174：字号/粗细、颜色已支持时钟/分钟独立，关闭拆分时保留双段（不砍分钟段），
+            // 仅隐藏分钟输入框；再次打开时用户为分钟设置的字号/颜色仍在。
+            // 173：TimeFont 同样保留双段，仅隐藏“选择字体（分钟）”入口。
         }
     }
 
@@ -436,6 +464,17 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     NSString *v = [parts.firstObject stringByTrimmingCharactersInSet:
                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     [prefs setObject:[NSString stringWithFormat:@"%@/%@", v, v] forKey:key];
+}
+
+// 174：双段输入框（TimeSizeWeight / TimeColorHex）只写指定段，保留另一段；缺段补空。
+- (void)lt_writePairValue:(id)value forKey:(NSString *)key segment:(NSInteger)segment
+                     prefs:(NSMutableDictionary *)prefs {
+    NSString *raw = [prefs[key] isKindOfClass:[NSString class]] ? prefs[key] : @"";
+    NSMutableArray<NSString *> *parts =
+        [[raw componentsSeparatedByString:@"/"] mutableCopy] ?: [NSMutableArray array];
+    while ((NSInteger)parts.count <= segment) [parts addObject:@""];
+    parts[segment] = [value isKindOfClass:[NSString class]] ? value : @"";
+    [prefs setObject:[parts componentsJoinedByString:@"/"] forKey:key];
 }
 
 - (void)linkSplitFont:(NSMutableDictionary *)prefs {

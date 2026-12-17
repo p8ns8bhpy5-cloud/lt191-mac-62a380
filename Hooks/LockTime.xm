@@ -5125,12 +5125,11 @@ static void applyStyles(void) {
         } else {
             mX = hX; mY = hY;
         }
-        // 时钟字号/颜色；拆分时字号/粗细/颜色仍继承时钟（面板只有一组），但字体独立（TimeFont 双段，分钟可单独选）
+        // 时钟/分钟各自的字号、粗细、颜色、字体（TimeSizeWeight/TimeColorHex/TimeFont 均为双段，前时钟后分钟）。
+        // 173：字体独立；174：字号/粗细/颜色也独立。旧配置双段相同，升级后默认与时钟一致，可在面板分别调整。
         readSizeWeightPair(prefs, @"Time", 18, 4, 18, 4, &hS, &hW, &mS, &mW);
         readHexColorPair(prefs, @"Time", &hColor, &mColor);
         readFontPair(prefs, @"Time", &hFont, &mFont);
-        // 173：移除 mFont = hFont 强制覆盖——拆分时分钟用独立字体（TimeFont 第 2 段，空串回退系统字体）
-        if (gTimeSplit) { mS = hS; mW = hW; mColor = hColor; }
         activeSplit = gTimeSplit;
 
         gHourLabel.hidden = NO;
