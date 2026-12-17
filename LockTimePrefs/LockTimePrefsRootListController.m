@@ -5,6 +5,10 @@
 //   - 时间1 时钟/分钟合并为一个“选择字体”，日期/星期合并为一个“选择字体”（均写双段相同值）
 //   - 农历/自定义文本只保留“选择字体”，所有导入统一收归底部“字体库”组
 //   - 字体改为“导入字体（文件 App）+ 选择字体（自动枚举 /var/mobile/LockTime/Fonts）”
+//  173：
+//   - 拆分时钟与分钟后，时钟/分钟字体重新独立：TimeFont 双段 segment0/1 分别选择；
+//     “选择字体（分钟）”按钮带 showWhenKey=TimeSplit，仅拆分开启时出现（getter 条件过滤）。
+//   - 字号/粗细/颜色仍时钟分钟共用；DateFont（日期/星期）保持双段相同。
 //
 
 #import "LockTimePrefsRootListController.h"
@@ -317,13 +321,35 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
         [fm createDirectoryAtPath:kFontsDir withIntermediateDirectories:YES
                       attributes:@{NSFilePosixPermissions: @0777} error:nil];
     }
-    // 合并字体（时间1时钟/分钟、日期/星期）旧配置一次性归一化为双段相同值
+    // 173：按当前开关过滤条件显示项（如“选择字体（分钟）”仅在 TimeSplit 开启时出现）
+    [self lt_applyConditionalSpecifiers];
+    // 合并字体（日期/星期）旧配置一次性归一化为双段相同值
     [self lt_normalizeMergedFonts];
     // 显式绑定按钮 target/action（兜底：不依赖 plist 解析差异，保证“选择/导入/刷新”可点）
     [self lt_bindFontActions];
     // 给“选择字体”按钮动态追加当前已选字体名
     [self lt_refreshFontButtonTitles];
     return _specifiers;
+}
+
+// 173：支持 plist 自定义属性 showWhenKey/showWhenValue：仅当某开关当前值等于 showWhenValue
+// （缺省 showWhenValue=1，即开关打开）时保留该 specifier，否则从列表移除。
+// 每次 reloadSpecifiers 都会重跑 specifiers getter，故开关切换后分钟字体按钮即时出现/消失。
+- (void)lt_applyConditionalSpecifiers {
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
+    NSMutableArray<PSSpecifier *> *kept = [NSMutableArray arrayWithCapacity:_specifiers.count];
+    for (PSSpecifier *spec in _specifiers) {
+        NSString *showKey = [spec propertyForKey:@"showWhenKey"];
+        if ([showKey isKindOfClass:[NSString class]] && showKey.length) {
+            id raw = prefs[showKey];
+            BOOL on = [raw respondsToSelector:@selector(boolValue)] ? [raw boolValue] : NO;
+            id wantRaw = [spec propertyForKey:@"showWhenValue"];
+            BOOL wantOn = wantRaw ? [wantRaw boolValue] : YES;
+            if (on != wantOn) continue;
+        }
+        [kept addObject:spec];
+    }
+    _specifiers = kept;
 }
 
 // 遍历所有带 action 的按钮 specifier，确保 target=self 且 action 已正确绑定
@@ -368,7 +394,8 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
             [self unlinkSplitPair:prefs key:@"TimeXY"];
             [self unlinkSplitPair:prefs key:@"TimeSizeWeight"];
             [self unlinkSplitPair:prefs key:@"TimeColorHex"];
-            // 字体已合并为时钟/分钟共用：TimeFont 始终保留双段相同值，关闭拆分也不砍段
+            // 173：TimeFont 时钟/分钟已独立，关闭拆分时保留双段（不砍分钟字体），仅隐藏“选择字体（分钟）”入口；
+            // 再次打开拆分时 linkSplitFont 见已是双段会直接保留用户为分钟选过的字体。
         }
     }
 
@@ -491,14 +518,15 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
     [prefs writeToFile:kPrefsPath atomically:YES];
 }
 
-// 合并字体迁移：TimeFont（时钟/分钟）、DateFont（日期/星期）旧配置若两段不同，
-// 以第一段（时钟/日期）为准归一化为双段相同值；已是相同值或缺失则不动（幂等）。
+// 合并字体迁移：DateFont（日期/星期）旧配置若两段不同，以第一段（日期）为准归一化为双段相同值；
+// 已是相同值或缺失则不动（幂等）。
+// 173：TimeFont（时钟/分钟）已改为可独立选择，不再做“两段强制相同”归一化，保留用户各自的字体。
 - (void)lt_normalizeMergedFonts {
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
     BOOL changed = NO;
     NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    for (NSString *key in @[@"TimeFont", @"DateFont"]) {
+    for (NSString *key in @[@"DateFont"]) {
         NSString *raw = prefs[key];
         if (![raw isKindOfClass:[NSString class]]) continue;
         NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"/"];

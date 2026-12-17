@@ -29,7 +29,7 @@
 			<key>label</key>
 			<string>时间1</string>
 			<key>footerText</key>
-			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。时钟与分钟共用同一个字体，可在底部「字体库」统一导入。</string>
+			<string>时间1 与 时间2 互斥：打开任一个会自动关闭另一个；两个都关闭则恢复系统原生时间。开启「拆分时钟与分钟」后，时钟与分钟可分别选择字体（分钟字体入口仅在拆分开启时显示）；字号、粗细、颜色仍共用。字体均从底部「字体库」选择。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -89,9 +89,25 @@
 			<key>fontKey</key>
 			<string>TimeFont</string>
 			<key>fontSegment</key>
-			<integer>-2</integer>
+			<integer>0</integer>
 			<key>label</key>
-			<string>选择字体（时钟/分钟共用）</string>
+			<string>选择字体（时钟）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>lt_pickFont:</string>
+			<key>fontKey</key>
+			<string>TimeFont</string>
+			<key>fontSegment</key>
+			<integer>1</integer>
+			<key>label</key>
+			<string>选择字体（分钟）</string>
+			<key>showWhenKey</key>
+			<string>TimeSplit</string>
+			<key>showWhenValue</key>
+			<integer>1</integer>
 		</dict>
 
 		<dict>
