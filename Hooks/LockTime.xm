@@ -1135,6 +1135,20 @@ static BOOL insideNotificationChain(UIView *v) {
     return NO;
 }
 
+// 系统密码输入界面祖先判定：真机日志（LockTime(6/7).log，v180 修复）实证 iOS17 密码界面整棵子树都在
+// SBUIPasscodeLockViewSimpleFixedDigitKeypad 内——含顶部“输入密码”标题（…>SBUIPasscodeLockView…>UIView>UILabel，
+// frame y=101）、SBUIPasscodeBiometricAuthenticationView>SBUIPasscodePillButton 内“使用密码”按钮、
+// SBUIPasscodeLockNumberPad 数字键盘。密码界面是系统安全界面，插件绝不隐藏其中任何元素，也不参与提示词/电量规则，
+// 避免 matchesUnlockHintText 命中“密码/输入密码”把密码界面顶部提示误藏。
+static BOOL insidePasscodeChain(UIView *v) {
+    UIView *node = v;
+    while (node) {
+        if ([NSStringFromClass([node class]) hasPrefix:@"SBUIPasscode"]) return YES;
+        node = node.superview;
+    }
+    return NO;
+}
+
 // 锁屏底部快捷操作区（手电筒 / 相机）祖先判定：真机日志实证该区按钮内 UIImageView(30×30) 位于
 // CSQuickActionsView > CSQuickActionsButton，不得被充电大图标规则误隐藏。
 static BOOL insideQuickActions(UIView *v) {
@@ -1280,11 +1294,43 @@ static UIWindow *bestDisplayWindow(void) {
 // ===================== 文本刷新 =====================
 // 178 省电：文本未变化时跳过 UILabel setText，避免静止锁屏每 0.12s 触发无谓的布局/重绘。
 // 样式（字体/颜色/字号）变化走 applyStyles 主动 setNeedsDisplay，不依赖这里的文本赋值。
-static inline void LTSetTextIfChanged(UILabel *label, NSString *newText) {
-    if (!label) return;
+static inline BOOL LTSetTextIfChanged(UILabel *label, NSString *newText) {
+    if (!label) return NO;
     NSString *cur = label.text;
-    if ((cur.length == 0 && newText.length == 0) || [cur isEqualToString:newText]) return;
+    if ((cur.length == 0 && newText.length == 0) || [cur isEqualToString:newText]) return NO;
     label.text = newText;
+    return YES;
+}
+
+// 180：拆分标准态严格锚定——时钟 HH / 分钟 mm 各自锁定独立中心（用户权威意图：两个都单独以中间点
+// 为基准，数字变化时各自围绕自己的中心向左右对称扩展，中心永不漂移）。refreshTexts 文本变化后调用，
+// 兜底任何运行时路径（系统布局 / 复用 / 残留 transform）对 center 的改动。
+// compact 横排期间（gLTAltTarget/gLTAltAnimating 或 transform 非 identity）由 LTAlt 引擎接管，这里绝不覆盖。
+static void LTAnchorSplitStandard(void) {
+    if (gTimeActive != 1 || !gTimeSplit || !gHourLabel || !gMinuteLabel) return;
+    if (gLTAltTarget || gLTAltAnimating) return;
+    if (!CGAffineTransformIsIdentity(gHourLabel.transform) ||
+        !CGAffineTransformIsIdentity(gMinuteLabel.transform)) return;
+    if (gLTTimeStdCenter.x <= 0.0 || gLTTimeStdCenter.y <= 0.0 ||
+        gLTMinStdCenter.x <= 0.0 || gLTMinStdCenter.y <= 0.0) return;
+    // 标准态 frame 在 applyStyles 已按整屏宽 + 正确高度布好且无约束，这里只需把 center 钉回缓存的独立中心。
+    gHourLabel.center = gLTTimeStdCenter;
+    gMinuteLabel.center = gLTMinStdCenter;
+}
+
+// 180：拆分几何诊断（仅在 HH/mm 文本变化时写，每分钟至多一条，不刷屏）。
+// 真机定位“改变时间时偏”：对比 label 实际 center 与缓存标准中心、label 宽度、transform、compact 状态。
+static void LTLogSplitAnchor(BOOL hChanged, BOOL mChanged) {
+    if (!gHourLabel || !gMinuteLabel) return;
+    writeLog([NSString stringWithFormat:
+        @"[LT-SPLIT] hChg=%d mChg=%d HH='%@' w=%.1f c=(%.1f,%.1f) tf=(%.2f,%.2f) | mm='%@' w=%.1f c=(%.1f,%.1f) tf=(%.2f,%.2f) | stdH=(%.1f,%.1f) stdM=(%.1f,%.1f) target=%d anim=%d",
+        hChanged ? 1 : 0, mChanged ? 1 : 0,
+        gHourLabel.text ?: @"", gHourLabel.bounds.size.width,
+        gHourLabel.center.x, gHourLabel.center.y, gHourLabel.transform.a, gHourLabel.transform.d,
+        gMinuteLabel.text ?: @"", gMinuteLabel.bounds.size.width,
+        gMinuteLabel.center.x, gMinuteLabel.center.y, gMinuteLabel.transform.a, gMinuteLabel.transform.d,
+        gLTTimeStdCenter.x, gLTTimeStdCenter.y, gLTMinStdCenter.x, gLTMinStdCenter.y,
+        gLTAltTarget ? 1 : 0, gLTAltAnimating ? 1 : 0]);
 }
 
 static void refreshTexts(void) {
@@ -1299,10 +1345,16 @@ static void refreshTexts(void) {
             // 177：compact 横排期间也不合并文本——由 LTAlt 引擎驱动分钟 label 滑到时钟后、
             // 冒号 label 淡入、两个 label 各自等比缩小；这里始终保持 HH / mm 双文本。
             gHourLabel.hidden = NO;
-            LTSetTextIfChanged(gHourLabel, ltHourString());
+            BOOL hChanged = LTSetTextIfChanged(gHourLabel, ltHourString());
+            BOOL mChanged = NO;
             if (gMinuteLabel) {
                 gMinuteLabel.hidden = NO;
-                LTSetTextIfChanged(gMinuteLabel, ltMinuteString());
+                mChanged = LTSetTextIfChanged(gMinuteLabel, ltMinuteString());
+            }
+            // 180：文本变化后严格锚定两个独立中心并记录几何（compact 动画期间锚定函数内部自动跳过）
+            if (hChanged || mChanged) {
+                LTAnchorSplitStandard();
+                LTLogSplitAnchor(hChanged, mChanged);
             }
         } else {
             // 时间1 合并（普通字体）或 时间2（axs66 可变字体）：完整时间（带冒号），分钟标签隐藏
@@ -1547,6 +1599,23 @@ static void hideLockScreenExtras(void) {
             }
 
             NSString *cls = NSStringFromClass([v class]);
+
+            // 密码输入界面（SBUIPasscode* 子树）是系统安全界面：绝不隐藏其中任何元素；
+            // 同时把旧版本曾误藏的“输入密码/使用密码”等提示文本自愈恢复（升级后进入密码界面半秒内生效）。
+            // 只恢复“插件历史上会藏的提示/电量文本 label”，不碰系统自身本来就 hidden 的其它视图。
+            if (insidePasscodeChain(v)) {
+                if (v.isHidden && [v isKindOfClass:[UILabel class]]) {
+                    NSString *pcText = labelText((UILabel *)v);
+                    if (pcText.length &&
+                        (matchesUnlockHintText(pcText) || matchesBatteryPercentText(pcText))) {
+                        v.hidden = NO;
+                        if (diag) writeLog([NSString stringWithFormat:
+                            @"[HIDE-PASSCODE-RESTORE] %@ text=%@", cls, pcText]);
+                    }
+                }
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
 
             // 容器级：原生提示词专用容器整体隐藏。系统重建实例 / 重设文本 / 重排后会再次把
             // 容器置回可见，这里每轮都强制 hidden=YES（不再因已隐藏而跳过），压住挂载到

@@ -13,7 +13,6 @@
 
 #import "LockTimePrefsRootListController.h"
 #import "LockTimeTheme.h"
-#import "LockTimeHeaderView.h"
 #import <Preferences/PSSpecifier.h>
 #import <Preferences/PSListController.h>
 #import <objc/runtime.h>
@@ -127,7 +126,6 @@ static void LTTSwizzle(Class cls, SEL orig, SEL repl) {
 @end
 
 @interface LockTimePrefsRootListController () <UIDocumentPickerDelegate, UIColorPickerViewControllerDelegate>
-@property (nonatomic, strong) LockTimeHeaderView *lt_headerView;
 @property (nonatomic, strong) UIColorPickerViewController *lt_colorPicker;
 @property (nonatomic, copy) NSString *lt_colorKey;
 @property (nonatomic, assign) NSInteger lt_colorSegment;
@@ -211,48 +209,21 @@ static UIImage *LTColorDotImage(UIColor *color) {
     self.title = @"漾 时";
     self.view.tintColor = LTThemeColor();
     self.table.tintColor = LTThemeColor();
-    [self lt_installHeader];
+    // 180：移除顶部品牌大卡片（图标 + 名称 + 说明），总开关组直接置顶；不挂 tableHeaderView。
+    self.table.tableHeaderView = nil;
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    [self lt_syncHeaderWidth];
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [self lt_syncHeaderWidth];
-}
-
-- (void)lt_installHeader {
-    if (!self.table) return;
-    CGFloat width = self.table.bounds.size.width;
-    if (width <= 0) width = [UIScreen mainScreen].bounds.size.width;
-    CGFloat height = [LockTimeHeaderView lt_preferredHeight];
-    LockTimeHeaderView *header =
-        [[LockTimeHeaderView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
-    self.lt_headerView = header;
-    self.table.tableHeaderView = header;
-}
-
-- (void)lt_syncHeaderWidth {
-    if (!self.table) return;
-    if (!self.lt_headerView) {
-        [self lt_installHeader];
-        return;
+// 180：总开关行加高，给放大的开关 / 标题留足垂直空间；其余行沿用系统默认高度。
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *specifier = [self specifierAtIndexPath:indexPath];
+    if ([[specifier propertyForKey:@"key"] isEqualToString:@"Enable"]) {
+        return 66.0;
     }
-    CGFloat width = CGRectGetWidth(self.table.bounds);
-    if (width <= 0) return;
-    BOOL needsAttach = (self.table.tableHeaderView != self.lt_headerView);
-    BOOL widthChanged = fabs(self.lt_headerView.bounds.size.width - width) > 0.5;
-    if (needsAttach || widthChanged) {
-        CGRect frame = self.lt_headerView.frame;
-        frame.size.width = width;
-        frame.size.height = [LockTimeHeaderView lt_preferredHeight];
-        self.lt_headerView.frame = frame;
-        // 重新赋值以让 table 按新宽度重算 header 高度与 contentSize。
-        self.table.tableHeaderView = self.lt_headerView;
+    // 防御：PSListController 若未实现该 delegate 方法，直接向 super 发消息会 unrecognized selector 崩溃。
+    if ([self.superclass instancesRespondToSelector:@selector(tableView:heightForRowAtIndexPath:)]) {
+        return [super tableView:tableView heightForRowAtIndexPath:indexPath];
     }
+    return 44.0;
 }
 
 // 每个 cell 即将显示时统一主题：开关着色 + 左侧 SF Symbol 图标。
@@ -267,12 +238,25 @@ static UIImage *LTColorDotImage(UIColor *color) {
 }
 
 - (void)lt_applyThemeToCell:(UITableViewCell *)cell specifier:(PSSpecifier *)specifier {
+    NSString *cellKey = [specifier propertyForKey:@"key"];
+    BOOL isMasterSwitch = [cellKey isEqualToString:@"Enable"];
+
     // 开关统一为主题色（UISwitch 可能挂在 accessoryView 或 contentView）。
     for (UIView *sub in [self lt_allSubviewsOfView:cell]) {
         if ([sub isKindOfClass:[UISwitch class]]) {
-            ((UISwitch *)sub).onTintColor = LTThemeColor();
+            UISwitch *sw = (UISwitch *)sub;
+            sw.onTintColor = LTThemeColor();
+            // 180：总开关行放大开关；其余行恢复标准尺寸（cell 复用防残留）。
+            sw.transform = isMasterSwitch
+                ? CGAffineTransformMakeScale(1.30, 1.30)
+                : CGAffineTransformIdentity;
         }
     }
+
+    // 总开关标题放大加粗；其余行恢复系统标准字体（cell 复用防残留）。
+    cell.textLabel.font = isMasterSwitch
+        ? [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold]
+        : [UIFont systemFontOfSize:17.0 weight:UIFontWeightRegular];
 
     // 每次显示先恢复文本自适应默认，避免 cell 复用把颜色行的缩小设置带到其他行。
     cell.textLabel.adjustsFontSizeToFitWidth = NO;
@@ -301,7 +285,7 @@ static UIImage *LTColorDotImage(UIColor *color) {
 
     NSString *symbol = [self lt_symbolNameForSpecifier:specifier];
     if (symbol.length) {
-        UIImage *image = LTSymbolImage(symbol, 18.0);
+        UIImage *image = LTSymbolImage(symbol, isMasterSwitch ? 24.0 : 18.0);
         if (image) {
             cell.imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
             cell.imageView.tintColor = LTThemeColor();

@@ -13,9 +13,6 @@ UIColor *LTThemeColor(void);
 /// 强调色的淡背景（版本胶囊等）
 UIColor *LTThemeTintBackground(void);
 
-/// 面板头部 / 入口使用的应用图标（优先 @4x，回退 @3x/@2x）
-UIImage *_Nullable LTAppIcon(void);
-
 /// 指定字号的 SF Symbol 模板图（不存在时返回 nil，调用方判空）
 UIImage *_Nullable LTSymbolImage(NSString *name, CGFloat pointSize);
 

@@ -36,20 +36,6 @@ UIColor *LTThemeTintBackground(void) {
     return bg;
 }
 
-UIImage *LTAppIcon(void) {
-    static UIImage *icon;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSBundle *bundle = [NSBundle bundleForClass:[LockTimeTheme class]];
-        NSString *path = [bundle pathForResource:@"icon@4x" ofType:@"png"];
-        if (!path) path = [bundle pathForResource:@"icon@3x" ofType:@"png"];
-        if (!path) path = [bundle pathForResource:@"icon@2x" ofType:@"png"];
-        if (!path) path = [bundle pathForResource:@"icon" ofType:@"png"];
-        icon = path ? [UIImage imageWithContentsOfFile:path] : nil;
-    });
-    return icon;
-}
-
 UIImage *LTSymbolImage(NSString *name, CGFloat pointSize) {
     if (name.length == 0) return nil;
     UIImageSymbolConfiguration *cfg =
