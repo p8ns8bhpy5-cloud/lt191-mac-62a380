@@ -1,5 +1,5 @@
 //
-// LockTimePB.m —— 漾时 LockTime v192 PosterBoard 原生编辑联动模块（原生字体拉长+原生色滑杆改玻璃强度，无自绘时钟）
+// LockTimePB.m —— 漾时 LockTime v193 PosterBoard 原生编辑联动模块（原生字体拉长+原生色滑杆改玻璃强度，无自绘时钟）
 // 仅注入 com.apple.PosterBoard（配套 LockTimePB.plist）。
 // 纯 runtime 方法替换（method_setImplementation / class_addMethod），不链接 CydiaSubstrate / libellekit。
 //
@@ -1472,8 +1472,7 @@ static void PBColorPickerLayout(UIViewController *vc) {
             CGFloat prefStrength = PBNum(prefs, @"GlassStrength", gPBGlassStrength);
             if (!inited) {
                 gPBGlassStrength = MAX(0.0, MIN(100.0, prefStrength));
-                gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", 1.0) > 0.5) || gPBGlassStrength > 0.5;
-                if (!gPBGlassEnabled) gPBGlassStrength = 0.0;
+                gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", 0.0) > 0.5);
                 PBSetNativeGlassSliderValue(nativeColorSlider, gPBGlassStrength);
                 objc_setAssociatedObject(nativeColorSlider, kPBNativeGlassInitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             } else if (!nativeColorSlider.isTracking && !sPBSettingGlassSliderValue) {
@@ -2020,13 +2019,14 @@ static void PBInstallHooks(void) {
         .enabled = ^BOOL(void) { return gPBSessionActive && gPBSelectedFontIdx == 0; },
         .hght = ^CGFloat(void) { return gPBHght; },
         .wdth = ^CGFloat(void) { return gPBWidthAxis > 0 ? gPBWidthAxis : 100.0; },
+        .pointSize = ^CGFloat(void) { return gPBFontSize > 0 ? gPBFontSize : 100.0; },
         .wght = ^CGFloat(void) { return gPBWeight > 0 ? gPBWeight : 400.0; },
         .glassEnabled = ^BOOL(void) { return gPBGlassEnabled && gPBSelectedFontIdx == 0; },
         .glassStrength = ^CGFloat(void) { return gPBGlassStrength / 100.0; }
     }, ^(NSString *msg) { PBLog(msg); });
     LTNInstallHooks();
 
-    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard v192 hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d sliderSetV=%d sliderAnimV=%d ctrlSend=%d",
+    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard v193 hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d sliderSetV=%d sliderAnimV=%d ctrlSend=%d",
           rootCls != nil, dispCls != nil, tvCls != nil, pdcCls != nil, cpCls != nil,
           sPBOrigUISliderSetValue != NULL, sPBOrigUISliderSetValueAnim != NULL, sPBOrigControlSendActions != NULL]);
 }
@@ -2049,7 +2049,7 @@ static void LockTimePBConstructor(void) {
             Dl_info info;
             NSString *selfPath = @"(unknown)";
             if (dladdr((void *)&LockTimePBConstructor, &info) && info.dli_fname) selfPath = [NSString stringWithUTF8String:info.dli_fname];
-            NSString *mark = [NSString stringWithFormat:@"version=v192\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            NSString *mark = [NSString stringWithFormat:@"version=v193\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
                               [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
             [mark writeToFile:@"/var/mobile/LockTimePB.ctor" atomically:YES encoding:NSUTF8StringEncoding error:nil];
             chmod("/var/mobile/LockTimePB.ctor", 0666);
@@ -2064,7 +2064,7 @@ static void LockTimePBConstructor(void) {
             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), (uint64_t)(0.25 * NSEC_PER_SEC), (uint64_t)(0.05 * NSEC_PER_SEC));
             dispatch_source_set_event_handler(timer, ^{ PBPollTick(); });
             dispatch_resume(timer);
-            PBLog(@"LockTimePB 已加载并启动定时巡检（v192 原生字体拉长+原生色滑杆玻璃强度+把手）");
+            PBLog(@"LockTimePB 已加载并启动定时巡检（v193 原生字体拉长+原生色滑杆玻璃强度+把手）");
         });
     }
 }

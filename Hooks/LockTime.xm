@@ -30,6 +30,9 @@
 #import <objc/message.h>
 #import "clockformat.h"
 #import "LTNativeStretch.h"
+#import <sys/sysctl.h>
+#import <signal.h>
+#include <string.h>
 #import "lunar.h"
 
 // ===================== 常量 =====================
@@ -111,6 +114,7 @@ static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
 static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
 static BOOL LTUseNativeStretchMode(void);    // 192：时间2 第1字体使用原生 UILabel 承载 axs66 可变字体拉长
 static void LTApplyNativeStretchNow(void);
+static void LTPosterBoardWatchdogTick(void);
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
 static void layoutDateWeekViews(CGFloat containerW);
 // 153：compact 态下 refreshTexts 重置日期布局后，按当前进度重放日期/星期滑动位置（定义在 BTAlt 区）
@@ -7327,6 +7331,7 @@ static void LTApplyNativeStretchNow(void) {
     if (tv.isHidden) tv.hidden = NO;
     for (UIView *v = tv; v; v = v.superview) {
         NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if (v.isHidden) v.hidden = NO;
         if (v.alpha < 0.05) v.alpha = 1.0;
         if (v.layer.opacity < 0.05) v.layer.opacity = 1.0f;
         if ([cn containsString:@"CSProminentDisplayView"] || [cn containsString:@"SBFLockScreenDateView"] || [v isKindOfClass:[UIWindow class]]) break;
@@ -8243,6 +8248,71 @@ static void LTStartNativeTimer(void) {
     dispatch_resume(gLTNativeTimer);
 }
 
+
+// 193：SpringBoard 侧 PosterBoard 注入看门狗。
+// 背景：postinst 的 killall/pgrep 在 NathanLR 精简环境下可能不存在；且只要 PosterBoard 没重启就不会加载新版 dylib。
+// SB 以 mobile 身份运行，与 PosterBoard 同 uid，可用 sysctl 枚举进程并直接 kill(pid, SIGKILL) 触发 launchd 重新拉起注入。
+static void LTPosterBoardWatchdogTick(void) {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    static NSTimeInterval sFirstSeenAt = 0.0;
+    static NSTimeInterval sLastRunAt = 0.0;
+    static NSTimeInterval sLastKillAt = 0.0;
+    static NSInteger sKillRounds = 0;
+    static BOOL sReportedOK = NO;
+    static NSTimeInterval sLastFailLogAt = 0.0;
+    if (sFirstSeenAt <= 0.0) sFirstSeenAt = now;
+    if (now - sLastRunAt < 6.0) return;
+    sLastRunAt = now;
+    if (now - sFirstSeenAt < 4.0) return; // 给 SB 启动阶段留足时间
+
+    @try {
+        NSString *ctor = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil];
+        if ([ctor containsString:@"version=v193"]) {
+            if (!sReportedOK) {
+                sReportedOK = YES;
+                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v193 LockTimePB");
+            }
+            return;
+        }
+        // 若用户正在原生编辑会话中，绝不杀 PosterBoard 打断操作
+        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/LockTime.editstate.plist"];
+        if ([st isKindOfClass:[NSDictionary class]] && [st[@"active"] boolValue]) {
+            double ping = [st[@"ping"] doubleValue];
+            if (ping > 0 && now - ping < 4.0) return;
+        }
+        // 用户可能刚打开编辑器但状态文件尚未写：若 gLTNativeEditActive 也先不动手
+        if (gLTNativeEditActive) return;
+
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+        size_t len = 0;
+        if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return;
+        NSMutableData *buf = [NSMutableData dataWithLength:len];
+        if (!buf || sysctl(mib, 4, buf.mutableBytes, &len, NULL, 0) != 0) return;
+        int count = (int)(len / sizeof(struct kinfo_proc));
+        struct kinfo_proc *kp = (struct kinfo_proc *)buf.mutableBytes;
+        NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            pid_t pid = kp[i].kp_proc.p_pid;
+            const char *comm = kp[i].kp_proc.p_comm;
+            if (pid > 1 && comm && strcmp(comm, "PosterBoard") == 0) [pids addObject:@(pid)];
+        }
+        if (pids.count == 0) return; // PosterBoard 当前未运行，下次拉起时会自动加载新版 dylib
+
+        if (sKillRounds < 6) {
+            if (now - sLastKillAt < 20.0) return; // 两轮重启之间至少等 20s 让其完成拉起与 dylib 写入
+            sLastKillAt = now;
+            sKillRounds++;
+            for (NSNumber *pn in pids) {
+                int rc = kill((pid_t)pn.intValue, SIGKILL);
+                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 未加载 v193，已发 SIGKILL pid=%@ rc=%d 第%ld轮", pn, rc, (long)sKillRounds]);
+            }
+        } else if (now - sLastFailLogAt > 30.0) {
+            sLastFailLogAt = now;
+            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v193 ctor，疑似 PosterBoard 未被 ElleKit 注入或过滤未命中（pids=%@）", (long)sKillRounds, pids]);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
 static void LTAttachNativeEditIntegration(void) {
     if ([NSThread isMainThread]) {
         @try {
@@ -8254,6 +8324,7 @@ static void LTAttachNativeEditIntegration(void) {
                     .enabled = ^BOOL(void) { return LTUseNativeStretchMode(); },
                     .hght = ^CGFloat(void) { return gShrinkAnimating ? gShrinkAxis : gBTBaseAxis; },
                     .wdth = ^CGFloat(void) { return gBTWidth > 0 ? gBTWidth : 100.0; },
+                    .pointSize = ^CGFloat(void) { return gBTSize > 0 ? gBTSize : 100.0; },
                     .wght = ^CGFloat(void) { return gBTWeight > 0 ? gBTWeight : 400.0; },
                     .glassEnabled = ^BOOL(void) { return gLTGlassEnabled; },
                     .glassStrength = ^CGFloat(void) { return gLTGlassStrength; }
@@ -8325,12 +8396,12 @@ static void LTAttachNativeEditIntegration(void) {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v192 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
-            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v192（普通 respring 不重启 PosterBoard 时此处会提示）
+            writeLog(@"[NATIVE-EDIT] v193 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
+            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v193（普通 respring 不重启 PosterBoard 时此处会提示）
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 NSString *pbMark = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil] ?: @"";
-                if ([pbMark containsString:@"version=v192"]) {
-                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v192 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
+                if ([pbMark containsString:@"version=v193"]) {
+                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v193 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
                 } else {
                     writeLog(@"[PB-CHECK] 警告：PosterBoard 尚未加载新版 LockTimePB（若仅 respring 可能仍未拉起 PosterBoard，请打开一次锁屏或手动 killall PosterBoard）");
                 }
@@ -8662,6 +8733,7 @@ static void startTimerIfNeeded(void) {
         if ((gExtraTick % 2) == 0 && LTUseNativeStretchMode()) {
             LTApplyNativeStretchNow();
         }
+        LTPosterBoardWatchdogTick();
         if (gExtraTick % 4 == 0) {
             // 每 ~0.5s 全树发现新实例并补套偏移
             sweepWidgetViews();
@@ -9719,7 +9791,7 @@ static int ltAcquireSingletonLock(void) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
         NSString *mark = [NSString stringWithFormat:
-            @"time=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            @"version=v193\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
             [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
         [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chmod("/var/mobile/LockTime.ctor", 0666);
@@ -9730,7 +9802,7 @@ static int ltAcquireSingletonLock(void) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime 已加载（时间1/时间2 合并版，iOS17 nathanlr rootless）");
+    writeLog(@"LockTime 已加载 v193（时间1/时间2 合并版，iOS17 nathanlr rootless 原生字体拉长）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); LTAttachNativeEditIntegration(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),

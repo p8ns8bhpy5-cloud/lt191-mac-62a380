@@ -9,6 +9,9 @@ static LTNProviderBlocks sP;
 static void (^sLogBlock)(NSString *) = nil;
 static BOOL sInAdjust = NO;
 static Class sTVClass = nil;
+static Class sSubLabelClasses[32] = {0};
+static int sSubLabelCount = 0;
+static void LTNEnsureConcreteLabelHooks(Class cls);
 
 static void LTNGlassRemoveLabelInternal(UILabel *label);
 static void LTNGlassSyncLabelInternal(UILabel *label);
@@ -33,6 +36,10 @@ static inline CGFloat LTNWDTHNow(void) {
     CGFloat v = 100.0;
     if (sP.wdth) { @try { v = sP.wdth(); } @catch (__unused NSException *e) {} }
     return v;
+}
+static inline CGFloat LTNPointSizeNow(void) {
+    if (sP.pointSize) { @try { return sP.pointSize(); } @catch (__unused NSException *e) {} }
+    return 0.0;
 }
 static inline CGFloat LTNWGHTNow(void) {
     CGFloat v = 400.0;
@@ -251,6 +258,18 @@ static CGRect LTNNativeFrameOfLabel(UILabel *lbl) {
     return cur;
 }
 
+static BOOL LTNClassHasDirectMethod(Class cls, SEL sel) {
+    if (!cls) return NO;
+    unsigned int cnt = 0;
+    Method *ms = class_copyMethodList(cls, &cnt);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < cnt; i++) {
+        if (method_getName(ms[i]) == sel) { found = YES; break; }
+    }
+    if (ms) free(ms);
+    return found;
+}
+
 static void LTNApplyLabelGeometry(UILabel *lbl, UIFont *origF, UIFont *newF) {
     CGRect origR = LTNNativeFrameOfLabel(lbl);
     if (origR.size.width <= 1.0 || origR.size.height <= 1.0) return;
@@ -287,13 +306,14 @@ static void LTNApplyLabelGeometry(UILabel *lbl, UIFont *origF, UIFont *newF) {
 @end
 @implementation LTNGlassMaskCache @end
 
-static UIImage *LTNGlassMaskImage(UILabel *label) {
-    if (!label || CGRectIsEmpty(label.bounds)) return nil;
+static UIImage *LTNGlassMaskImage(UILabel *label, CGRect glassRect) {
+    if (!label || CGRectIsEmpty(glassRect)) return nil;
     NSString *text = LTNLabelText(label);
     UIFont *font = label.font ?: [UIFont systemFontOfSize:100 weight:UIFontWeightSemibold];
-    CGSize size = label.bounds.size;
-    CGRect textRect = [label textRectForBounds:label.bounds limitedToNumberOfLines:1];
-    if (CGRectIsEmpty(textRect)) return nil;
+    CGRect trLocal = [label textRectForBounds:label.bounds limitedToNumberOfLines:1];
+    if (CGRectIsEmpty(trLocal)) return nil;
+    CGSize size = glassRect.size;
+    CGRect textRect = CGRectMake(trLocal.origin.x - glassRect.origin.x, trLocal.origin.y - glassRect.origin.y, trLocal.size.width, trLocal.size.height);
 
     LTNGlassMaskCache *cache = objc_getAssociatedObject(label, kLTNGlassCacheKey);
     if (!cache) { cache = [[LTNGlassMaskCache alloc] init]; objc_setAssociatedObject(label, kLTNGlassCacheKey, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -401,16 +421,24 @@ static id LTNGaussianFilter(CGFloat radius) {
 }
 - (void)refreshForLabel:(UILabel *)label {
     if (!label) return;
-    UIImage *img = LTNGlassMaskImage(label);
+    UIImage *img = LTNGlassMaskImage(label, self.frame);
     if (!img) { self.hidden = YES; return; }
     self.hidden = NO;
     self.sourceLabel = label;
+    self.backgroundColor = UIColor.clearColor;
+    _glyphMaskLayer.contentsGravity = kCAGravityResize;
     _glyphMaskLayer.frame = self.bounds;
     _glyphMaskLayer.contentsScale = img.scale;
     _glyphMaskLayer.contents = (__bridge id)img.CGImage;
     [self applyStyle];
 }
 @end
+
+static CGRect LTNGlassRectInLabel(UILabel *label) {
+    CGRect tr = [label textRectForBounds:label.bounds limitedToNumberOfLines:1];
+    if (tr.size.width < 2.0 || tr.size.height < 2.0) tr = label.bounds;
+    return CGRectInset(CGRectUnion(tr, label.bounds), -6.0, -6.0);
+}
 
 static void LTNGlassSyncLabelInternal(UILabel *label) {
     if (!label) return;
@@ -419,6 +447,22 @@ static void LTNGlassSyncLabelInternal(UILabel *label) {
         return;
     }
     if (label.hidden || label.bounds.size.width <= 1.0 || label.bounds.size.height <= 1.0) return;
+
+    CGRect gRect = LTNGlassRectInLabel(label);
+    // 先备好玻璃层与字形 mask，确认 mask 有效后再把原生文字设透明，杜绝“玻璃未出字先消失”
+    LTNGlassView *glass = objc_getAssociatedObject(label, kLTNGlassViewKey);
+    if (!glass) {
+        glass = [[LTNGlassView alloc] initWithFrame:gRect];
+        objc_setAssociatedObject(label, kLTNGlassViewKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [label addSubview:glass];
+    }
+    glass.frame = gRect;
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    glass.layer.mask.frame = glass.bounds;
+    [CATransaction commit];
+    [glass refreshForLabel:label];
+    if (glass.hidden) return;
+
     UIColor *cur = label.textColor;
     if (cur && ![cur isEqual:UIColor.clearColor]) {
         objc_setAssociatedObject(label, kLTNGlassColorKey, cur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -426,16 +470,6 @@ static void LTNGlassSyncLabelInternal(UILabel *label) {
     sInAdjust = YES;
     label.textColor = UIColor.clearColor;
     sInAdjust = NO;
-
-    LTNGlassView *glass = objc_getAssociatedObject(label, kLTNGlassViewKey);
-    if (!glass) {
-        glass = [[LTNGlassView alloc] initWithFrame:label.bounds];
-        objc_setAssociatedObject(label, kLTNGlassViewKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [label addSubview:glass];
-    }
-    glass.frame = label.bounds;
-    glass.strength = LTNGlassStrengthNow();
-    [glass refreshForLabel:label];
 }
 
 static void LTNGlassRemoveLabelInternal(UILabel *label) {
@@ -494,9 +528,12 @@ void LTNApplyToTimeView(UIView *tv) {
         }
         sInAdjust = YES;
         for (UILabel *l in labels) {
+            LTNEnsureConcreteLabelHooks([l class]);
             UIFont *origF = LTNOrigFontForLabel(l);
             objc_setAssociatedObject(l, kLTNOrigFontKey, origF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            UIFont *newF = LTNMakeFont(origF.pointSize, hght, wdth, wght);
+            CGFloat sz = LTNPointSizeNow();
+            if (sz <= 0.0) sz = origF.pointSize;
+            UIFont *newF = LTNMakeFont(sz, hght, wdth, wght);
             if (!newF) continue;
             UIFont *appliedF = objc_getAssociatedObject(l, kLTNAppliedFontKey);
             (void)appliedF;
@@ -508,6 +545,23 @@ void LTNApplyToTimeView(UIView *tv) {
         }
         sInAdjust = NO;
         LTNGlassSyncOnTimeView(tv);
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        static NSTimeInterval sLastLTNApplyLog = 0.0;
+        if (labels.count > 0 && (now - sLastLTNApplyLog > 3.0 || !objc_getAssociatedObject(tv, kLTNGlassCacheKey))) {
+            sLastLTNApplyLog = now;
+            UILabel *l0 = labels[0];
+            UIFont *of = LTNOrigFontForLabel(l0);
+            UIFont *af = l0.font;
+            CGFloat mn0 = 0, mx0 = 0, mn1 = 0, mx1 = 0;
+            LTNMeasureInk(of, &mn0, &mx0, LTNLabelText(l0));
+            LTNMeasureInk(af, &mn1, &mx1, LTNLabelText(l0));
+            NSString *txt = LTNLabelText(l0);
+            if (txt.length > 16) txt = [txt substringToIndex:16];
+            LTNLog([NSString stringWithFormat:@"apply tv=%@ labels=%lu l0=%@ text=%@ origF=%@/%.1f inkH=%.1f -> newF=%@/%.1f inkH=%.1f HGHT=%.0f wght=%.0f frame=%@",
+                    NSStringFromClass([tv class]), (unsigned long)labels.count, NSStringFromClass([l0 class]), txt,
+                    of.fontName ?: @"?", of.pointSize, mx0 - mn0,
+                    af.fontName ?: @"?", af.pointSize, mx1 - mn1, hght, wght, NSStringFromCGRect(l0.frame)]);
+        }
     } @catch (__unused NSException *e) { sInAdjust = NO; }
 }
 
@@ -628,7 +682,8 @@ static void LTH_UILabelSetFont(id self, SEL _cmd, UIFont *font) {
     } else {
         font = LTNOrigFontForLabel(lbl); // 防止原生把已变体字体回灌进 setFont: 造成叠加
     }
-    UIFont *newF = LTNMakeFont(font.pointSize, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: font;
+    CGFloat fSz = LTNPointSizeNow(); if (fSz <= 0.0) fSz = font.pointSize;
+    UIFont *newF = LTNMakeFont(fSz, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: font;
     objc_setAssociatedObject(lbl, kLTNAppliedFontKey, newF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sInAdjust = YES;
     if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(self, _cmd, newF);
@@ -649,7 +704,8 @@ static void LTH_UILabelSetAttrText(id self, SEL _cmd, NSAttributedString *attr) 
     }];
     if (!origF || LTNIsOurFont(origF)) origF = LTNOrigFontForLabel(lbl);
     objc_setAssociatedObject(lbl, kLTNOrigFontKey, origF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIFont *newF = LTNMakeFont(origF.pointSize, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
+    CGFloat fSz2 = LTNPointSizeNow(); if (fSz2 <= 0.0) fSz2 = origF.pointSize;
+    UIFont *newF = LTNMakeFont(fSz2, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
     objc_setAssociatedObject(lbl, kLTNAppliedFontKey, newF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSMutableAttributedString *m = [attr mutableCopy];
     [m addAttribute:NSFontAttributeName value:newF range:NSMakeRange(0, m.length)];
@@ -658,6 +714,25 @@ static void LTH_UILabelSetAttrText(id self, SEL _cmd, NSAttributedString *attr) 
     sInAdjust = NO;
     LTNApplyLabelGeometry(lbl, origF, newF);
     if (LTNGlassOnNow()) LTNGlassSyncLabelInternal(lbl);
+}
+
+static void LTNEnsureConcreteLabelHooks(Class cls) {
+    if (!cls || cls == [UILabel class]) return;
+    for (int i = 0; i < sSubLabelCount; i++) if (sSubLabelClasses[i] == cls) return;
+    if (sSubLabelCount < 32) sSubLabelClasses[sSubLabelCount++] = cls;
+    // 仅拦截子类自己重写的字体入口（如 _UIAnimatingLabel setFont:），内部统一走 UILabel 原始 setFont: 避免交叉淡入把变体字体冲掉
+    if (LTNClassHasDirectMethod(cls, @selector(setFont:))) {
+        Method m = class_getInstanceMethod(cls, @selector(setFont:));
+        if (m && method_getImplementation(m) != (IMP)LTH_UILabelSetFont) {
+            method_setImplementation(m, (IMP)LTH_UILabelSetFont);
+        }
+    }
+    if (LTNClassHasDirectMethod(cls, @selector(setAttributedText:))) {
+        Method m = class_getInstanceMethod(cls, @selector(setAttributedText:));
+        if (m && method_getImplementation(m) != (IMP)LTH_UILabelSetAttrText) {
+            method_setImplementation(m, (IMP)LTH_UILabelSetAttrText);
+        }
+    }
 }
 
 static void LTH_UILabelSetFrame(id self, SEL _cmd, CGRect rect) {
@@ -673,7 +748,8 @@ static void LTH_UILabelSetFrame(id self, SEL _cmd, CGRect rect) {
     }
     objc_setAssociatedObject(lbl, kLTNOrigFrameKey, [NSValue valueWithCGRect:rect], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIFont *origF = LTNOrigFontForLabel(lbl);
-    UIFont *newF = LTNMakeFont(origF.pointSize, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
+    CGFloat fSz2 = LTNPointSizeNow(); if (fSz2 <= 0.0) fSz2 = origF.pointSize;
+    UIFont *newF = LTNMakeFont(fSz2, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
     CGFloat off0 = LTNInkTopOffsetInLabel(rect.size, lbl, origF);
     CGFloat off1 = LTNInkTopOffsetInLabel(rect.size, lbl, newF);
     CGRect nf = rect;

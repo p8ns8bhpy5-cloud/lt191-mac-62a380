@@ -10,6 +10,7 @@ typedef struct LTNProviderBlocks {
     BOOL (^enabled)(void);          // 当前是否启用 axs66 原生字体拉长（第1字体模式）
     CGFloat (^hght)(void);          // HGHT 100~500（实时值，支持回缩插值）
     CGFloat (^wdth)(void);          // wdth 60~100
+    CGFloat (^pointSize)(void);     // 原生 label 使用的字号（<=0 时沿用原生 pointSize）
     CGFloat (^wght)(void);          // wght 1~1000
     BOOL (^glassEnabled)(void);     // 玻璃强度层开关
     CGFloat (^glassStrength)(void); // 玻璃强度 0~1

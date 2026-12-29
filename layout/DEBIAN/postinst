@@ -25,6 +25,36 @@ for c in /var/jb ""; do
     fi
 done
 
+# 193 铁律：严禁 cp -f 直接覆盖正在运行进程已 mmap 的 dylib！原地截断会触发 SpringBoard SIGBUS 崩溃并跌入安全模式/无注入重启。
+# 一律先写同目录临时文件、设好权限，再 mv -f 原子替换目录项（旧 inode 留给运行中进程，绝不崩溃；下次启动打开新 inode）。
+copy_atomic() {
+    src="$1"; dstdir="$2"
+    [ -f "$src" ] || return 0
+    if [ ! -d "$dstdir" ]; then
+        mkdir -p "$dstdir" 2>/dev/null || return 0
+    fi
+    bn=$(basename "$src")
+    if [ "$src" -ef "$dstdir/$bn" ] 2>/dev/null; then
+        return 0
+    fi
+    tmp="$dstdir/.${bn}.lt193.$$"
+    rm -f "$tmp" 2>/dev/null || true
+    if cp "$src" "$tmp" 2>/dev/null; then
+        case "$bn" in
+            *.dylib) chmod 0755 "$tmp" 2>/dev/null || true ;;
+            *)       chmod 0644 "$tmp" 2>/dev/null || true ;;
+        esac
+        chown root:wheel "$tmp" 2>/dev/null || true
+        if mv -f "$tmp" "$dstdir/$bn" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    rm -f "$dstdir/$bn" 2>/dev/null || true
+    cp "$src" "$dstdir/$bn" 2>/dev/null || true
+    return 0
+}
+
 if [ -n "$JBROOT" ]; then
     DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
     TI="$JBROOT/usr/lib/TweakInject"
@@ -64,14 +94,7 @@ if [ -n "$JBROOT" ]; then
                 rm -f "$TI/$old" 2>/dev/null || true
             done
             for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf" "$DL/LockTimePB.dylib" "$DL/LockTimePB.plist"; do
-                [ -f "$f" ] || continue
-                cp -f "$f" "$TI/" 2>/dev/null || true
-                case "$(basename "$f")" in
-                    LockTime.dylib)   chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true ;;
-                    LockTimePB.dylib) chmod 0755 "$TI/LockTimePB.dylib" 2>/dev/null || true ;;
-                    *.plist)          chmod 0644 "$TI/$(basename "$f")" 2>/dev/null || true ;;
-                    *.otf)            chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
-                esac
+                copy_atomic "$f" "$TI"
             done
         fi
     fi
@@ -91,7 +114,7 @@ for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
            "/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
            "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
     if [ -f "$src" ]; then
-        cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        copy_atomic "$src" "$FONT_DIR"
         chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
         break
     fi
@@ -125,16 +148,39 @@ done
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
-# 5) 192 关键修复：普通 respring（注销）只重启 SpringBoard，不会重启 PosterBoard 进程。
-#    若 PosterBoard 在装包前就已启动，旧进程不会重新 dlopen 新装的 LockTimePB.dylib（191 实测零 [PB] 日志根因）。
-#    这里后台延时 2 秒杀掉 PosterBoard（绝不碰 SpringBoard），下次锁屏/进入编辑时 launchd 拉起全新 PosterBoard 并注入 LockTimePB。
-#    子 shell 与内部全部 fd 重定向到 /dev/null，避免 dpkg/Sileo 因后台子进程持有 stdout/stderr 管道而卡住收尾。
+# 5) 193 同步重启 PosterBoard（PosterBoard 不是 SpringBoard，杀它不会导致注销或安全模式）：
+#    绝对路径查找 killall，并用 ps + shell 内建 kill -9 兜底（NathanLR 精简 rootless 下裸 killall/pgrep 常不在 PATH）。
 rm -f /var/mobile/Library/LockTime.editstate.plist 2>/dev/null || true
-echo "POSTINST v192: scheduled PosterBoard kill in 2s (pid=$(pgrep -x PosterBoard 2>/dev/null || true))" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+JBROOT_RESOLVED="${JBROOT:-/var/jb}"
+KA=""
+for k in "$JBROOT_RESOLVED/usr/bin/killall" "$JBROOT_RESOLVED/bin/killall" /var/jb/usr/bin/killall /usr/bin/killall; do
+    if [ -x "$k" ]; then KA="$k"; break; fi
+done
+PB_LOG_KILL="none"
+if [ -n "$KA" ]; then
+    "$KA" -9 PosterBoard >/dev/null 2>&1
+    PB_LOG_KILL="killall:$KA rc=$?"
+fi
+PSB=""
+for p in "$JBROOT_RESOLVED/bin/ps" "$JBROOT_RESOLVED/usr/bin/ps" /var/jb/bin/ps /usr/bin/ps /bin/ps; do
+    if [ -x "$p" ]; then PSB="$p"; break; fi
+done
+if [ -n "$PSB" ]; then
+    ps_out=$("$PSB" -ax -o pid=,comm= 2>/dev/null || "$PSB" -ax 2>/dev/null || true)
+    echo "$ps_out" | while IFS= read -r line; do
+        case "$line" in
+            *PosterBoard*)
+                set -- $line
+                case "${1:-}" in
+                    ''|*[!0-9]*) : ;;
+                    *) if [ "$1" -gt 1 ] 2>/dev/null; then kill -9 "$1" 2>/dev/null || true; fi ;;
+                esac
+                ;;
+        esac
+    done
+    PB_LOG_KILL="$PB_LOG_KILL + ps-builtin-kill($PSB)"
+fi
+echo "POSTINST v193: PosterBoard restart attempted ($PB_LOG_KILL)" >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
-(
-    sleep 2
-    killall PosterBoard >/dev/null 2>&1 || /usr/bin/killall PosterBoard >/dev/null 2>&1 || true
-) >/dev/null 2>&1 </dev/null &
 
 exit 0
