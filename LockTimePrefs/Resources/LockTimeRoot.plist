@@ -271,6 +271,45 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>液态玻璃</string>
+			<key>footerText</key>
+			<string>仅作用于时间数字字形；强度越高，模糊、高光与染色越明显。关闭后恢复原时间样式。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>key</key>
+			<string>GlassEnabled</string>
+			<key>label</key>
+			<string>启用数字液态玻璃</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>65</real>
+			<key>key</key>
+			<string>GlassStrength</string>
+			<key>label</key>
+			<string>玻璃强度</string>
+			<key>showValue</key>
+			<true/>
+			<key>min</key>
+			<real>0</real>
+			<key>max</key>
+			<real>100</real>
+			<key>step</key>
+			<real>1</real>
+			<key>isContinuous</key>
+			<true/>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>日期与星期</string>
 			<key>footerText</key>
 			<string>共用字体，样式可分别设置；紧凑横排时自动靠拢。</string>

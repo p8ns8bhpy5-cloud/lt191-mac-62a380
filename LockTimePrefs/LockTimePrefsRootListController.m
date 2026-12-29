@@ -468,6 +468,13 @@ static UIImage *LTColorDotImage(UIColor *color) {
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
 
+    if ([key isEqualToString:@"GlassStrength"]) {
+        CGFloat strength = [value respondsToSelector:@selector(doubleValue)]
+            ? [value doubleValue] : 65.0;
+        strength = MAX(0.0, MIN(100.0, round(strength)));
+        value = @(strength);
+    }
+
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
 

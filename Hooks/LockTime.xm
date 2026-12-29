@@ -38,6 +38,13 @@ static NSString *const kArtworkLogPath = @"/var/mobile/LockTime.artwork.log";
 static NSString *const kFontsDir  = @"/var/mobile/LockTime/Fonts";
 static NSString *const kPrefsChangedNotification = @"com.xiaoyu.locktime.prefschanged";
 
+// 数字字形液态玻璃：关联对象 key。颜色 key 保存玻璃开启前的真实时间色，
+// 玻璃只把源字形绘制透明，避免在字形内部再叠一层不透明文字。
+static const void *kLTGlassViewKey = &kLTGlassViewKey;
+static const void *kLTGlassTextColorKey = &kLTGlassTextColorKey;
+static const void *kLTGlassBTColorKey = &kLTGlassBTColorKey;
+static const void *kLTGlassMaskCacheKey = &kLTGlassMaskCacheKey;
+
 // ===================== 日志 =====================
 static void writeLog(NSString *msg) {
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
@@ -593,7 +600,13 @@ static CGFloat BTMaxGlyphHeight(CGFloat size) {
     [self setNeedsDisplay];
 }
 - (void)setBtColor:(UIColor *)btColor {
-    _btColor = btColor;
+    // 玻璃开启时同步逻辑会把 btColor 临时改成 clearColor；clear 不能覆盖用户原色缓存。
+    if (btColor && ![btColor isEqual:UIColor.clearColor]) {
+        objc_setAssociatedObject(self, kLTGlassBTColorKey, btColor,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    BOOL glassAttached = (objc_getAssociatedObject(self, kLTGlassViewKey) != nil);
+    _btColor = glassAttached ? UIColor.clearColor : btColor;
     [self setNeedsDisplay];
 }
 - (void)setBtTopInBounds:(CGFloat)btTopInBounds {
@@ -756,6 +769,431 @@ static BOOL           gArtworkWasBig = NO;    // 上一轮是否处于大封面�
 static NSString      *gArtworkLastMediaSig = nil; // 上次锁屏媒体视图摘要（变化时写独立诊断文件）
 static NSString      *gArtworkLastStructSig = nil; // 上次锁屏顶层结构粗签名（兜底：类名不匹配也能触发 dump）
 static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s）
+
+// ===================== 数字字形液态玻璃（SpringBoard 单进程近似实现） =====================
+// 只作用于时间1/时间2的数字笔画：CABackdropLayer 捕获锁屏背景，再用与真实时间一致的
+// CoreText/UILabel 字形 alpha 作为 mask。玻璃层作为时间 label 的子视图，自动跟随 compact
+// 横排、缩放、平移和 alpha，不逐帧重建 mask，也不改动已验收的时间几何状态机。
+static BOOL      gLTGlassEnabled = NO;
+static CGFloat   gLTGlassStrength = 0.65;   // 0~1，面板映射到模糊、染色和高光
+
+@interface LTGlyphMaskCache : NSObject
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic, copy) NSAttributedString *attributedText;
+@property (nonatomic, assign) CGSize size;
+@property (nonatomic, assign) NSTextAlignment alignment;
+@property (nonatomic, assign) CGFloat topInset;
+@property (nonatomic, assign) CGFloat topRelBaseline;
+@property (nonatomic, strong) UIImage *image;
+@end
+
+@implementation LTGlyphMaskCache
+@end
+
+@interface LTTimeGlyphGlassView : UIView
+@property (nonatomic, weak) UILabel *sourceLabel;
+@property (nonatomic, strong) CALayer *blurLayer;
+@property (nonatomic, strong) CALayer *glyphMaskLayer;
+@property (nonatomic, strong) CAGradientLayer *tintLayer;
+@property (nonatomic, strong) CAGradientLayer *sheenLayer;
+@property (nonatomic, assign) CGFloat strength;
+@property (nonatomic, assign) CGFloat lastBlurRadius;
+- (void)refreshForLabel:(UILabel *)label;
+- (void)applyGlassStyle;
+@end
+
+@implementation LTTimeGlyphGlassView
+
++ (Class)layerClass {
+    return NSClassFromString(@"CABackdropLayer") ?: [CALayer class];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = UIColor.clearColor;
+    self.opaque = NO;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _lastBlurRadius = -1.0;
+
+    _glyphMaskLayer = [CALayer layer];
+    _glyphMaskLayer.backgroundColor = UIColor.clearColor.CGColor;
+    _glyphMaskLayer.contentsGravity = kCAGravityCenter;
+    self.layer.mask = _glyphMaskLayer;
+
+    _tintLayer = [CAGradientLayer layer];
+    _tintLayer.startPoint = CGPointMake(0.0, 0.0);
+    _tintLayer.endPoint = CGPointMake(0.0, 1.0);
+    [self.layer addSublayer:_tintLayer];
+
+    _sheenLayer = [CAGradientLayer layer];
+    _sheenLayer.startPoint = CGPointMake(0.0, 0.0);
+    _sheenLayer.endPoint = CGPointMake(1.0, 1.0);
+    [self.layer addSublayer:_sheenLayer];
+
+    [self configureBackdrop];
+    return self;
+}
+
+- (void)configureBackdrop {
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    if (!backdropClass) return;
+
+    _blurLayer = [backdropClass layer];
+    _blurLayer.backgroundColor = UIColor.clearColor.CGColor;
+    _blurLayer.masksToBounds = YES;
+    @try {
+        [_blurLayer setValue:@NO forKey:@"layerUsesCoreImageFilters"];
+        [_blurLayer setValue:@YES forKey:@"windowServerAware"];
+        [_blurLayer setValue:[NSString stringWithFormat:
+            @"com.xiaoyu.locktime.glass.%p.blur", self] forKey:@"groupName"];
+        [_blurLayer setValue:@"com.xiaoyu.locktime" forKey:@"groupNamespace"];
+        [_blurLayer setValue:@YES forKey:@"ignoresScreenClip"];
+        [_blurLayer setValue:@0.5 forKey:@"scale"];
+    } @catch (__unused NSException *exception) {
+        _blurLayer = nil;
+        return;
+    }
+    [self.layer insertSublayer:_blurLayer atIndex:0];
+}
+
+static id LTCreateGaussianFilter(CGFloat radius) {
+    if (radius <= 0.0) return nil;
+    Class filterClass = NSClassFromString(@"CAFilter");
+    if (!filterClass) return nil;
+
+    id filter = nil;
+    SEL typeSelector = NSSelectorFromString(@"filterWithType:");
+    if ([filterClass respondsToSelector:typeSelector]) {
+        filter = ((id (*)(Class, SEL, NSString *))objc_msgSend)(
+            filterClass, typeSelector, @"gaussianBlur");
+    }
+    if (!filter) return nil;
+
+    @try {
+        [filter setValue:@(radius) forKey:@"inputRadius"];
+        [filter setValue:@YES forKey:@"inputNormalizeEdges"];
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+    return filter;
+}
+
+- (void)setStrength:(CGFloat)strength {
+    _strength = MAX(0.0, MIN(1.0, strength));
+    [self applyGlassStyle];
+}
+
+- (void)applyGlassStyle {
+    CGFloat s = _strength;
+    if (s <= 0.02) {
+        self.hidden = YES;
+        return;
+    }
+    self.hidden = NO;
+
+    UIColor *source = nil;
+    if (self.sourceLabel) {
+        source = objc_getAssociatedObject(self.sourceLabel, kLTGlassTextColorKey);
+        if (!source) source = objc_getAssociatedObject(self.sourceLabel, kLTGlassBTColorKey);
+    }
+    if (![source isKindOfClass:[UIColor class]]) source = UIColor.whiteColor;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    CGFloat tintTop = 0.10 + 0.16 * s;
+    CGFloat tintBottom = 0.035 + 0.055 * s;
+    _tintLayer.colors = @[
+        (id)[source colorWithAlphaComponent:tintTop].CGColor,
+        (id)[source colorWithAlphaComponent:tintBottom].CGColor
+    ];
+    _tintLayer.locations = @[@0.0, @1.0];
+
+    _sheenLayer.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.10 + 0.20 * s].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.04 + 0.08 * s].CGColor
+    ];
+    _sheenLayer.locations = @[@0.0, @0.48, @1.0];
+
+    CGFloat radius = 3.0 + 15.0 * s;
+    if (_blurLayer && fabs(radius - _lastBlurRadius) > 0.4) {
+        id blur = LTCreateGaussianFilter(radius);
+        if (blur) {
+            _blurLayer.filters = @[blur];
+            _lastBlurRadius = radius;
+        }
+    }
+
+    [CATransaction commit];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _blurLayer.frame = self.bounds;
+    _tintLayer.frame = self.bounds;
+    _sheenLayer.frame = self.bounds;
+    _glyphMaskLayer.frame = self.bounds;
+    [CATransaction commit];
+}
+
+- (void)refreshForLabel:(UILabel *)label {
+    if (!label) return;
+    UIImage *maskImage = LTGlyphMaskImageForLabel(label);
+    if (!maskImage) {
+        self.hidden = YES;
+        return;
+    }
+
+    self.hidden = NO;
+    self.sourceLabel = label;
+    _glyphMaskLayer.frame = self.bounds;
+    _glyphMaskLayer.contentsScale = maskImage.scale;
+    _glyphMaskLayer.contents = (__bridge id)maskImage.CGImage;
+    [self applyGlassStyle];
+}
+
+@end
+
+static BOOL LTGlyphFontEqual(UIFont *left, UIFont *right) {
+    if (left == right) return YES;
+    if (!left || !right) return NO;
+    return CFEqual((__bridge CFTypeRef)left, (__bridge CFTypeRef)right);
+}
+
+static UIImage *LTGlyphMaskImageForLabel(UILabel *label) {
+    if (!label || CGRectIsEmpty(label.bounds)) return nil;
+
+    BOOL customBT = [label isKindOfClass:[BTTimeLabel class]];
+    BTTimeLabel *btLabel = customBT ? (BTTimeLabel *)label : nil;
+    NSString *text = (customBT && btLabel.btText.length) ? btLabel.btText : label.text;
+    UIFont *font = (customBT && btLabel.btFont) ? btLabel.btFont : label.font;
+    NSAttributedString *attributed = (!customBT && label.attributedText.length)
+        ? label.attributedText : nil;
+    if (!text.length && !attributed.length) return nil;
+    if (!font) font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+
+    CGFloat topInset = customBT ? btLabel.btTopInBounds : 0.0;
+    CGFloat topRelBaseline = customBT ? btLabel.btTopRelBaseline : 0.0;
+    CGSize size = label.bounds.size;
+    NSTextAlignment alignment = label.textAlignment;
+
+    LTGlyphMaskCache *cache = objc_getAssociatedObject(label, kLTGlassMaskCacheKey);
+    if (!cache) {
+        cache = [[LTGlyphMaskCache alloc] init];
+        objc_setAssociatedObject(label, kLTGlassMaskCacheKey, cache,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    BOOL sameAttributed = (!attributed && !cache.attributedText) ||
+        [cache.attributedText isEqualToAttributedString:attributed];
+    if (cache.image &&
+        [cache.text isEqualToString:text ?: @""] &&
+        LTGlyphFontEqual(cache.font, font) &&
+        sameAttributed &&
+        CGSizeEqualToSize(cache.size, size) &&
+        cache.alignment == alignment &&
+        fabs(cache.topInset - topInset) < 0.01 &&
+        fabs(cache.topRelBaseline - topRelBaseline) < 0.01) {
+        return cache.image;
+    }
+
+    CGFloat scale = [UIScreen mainScreen].scale ?: 1.0;
+    UIGraphicsBeginImageContextWithOptions(size, NO, scale);
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    if (!context) {
+        UIGraphicsEndImageContext();
+        return nil;
+    }
+
+    CGContextSetFillColorWithColor(context, UIColor.whiteColor.CGColor);
+
+    if (customBT && btLabel.btText.length && btLabel.btFont) {
+        CGContextSaveGState(context);
+        CGContextTranslateCTM(context, 0.0, size.height);
+        CGContextScaleCTM(context, 1.0, -1.0);
+
+        NSDictionary *attributes = @{
+            (id)kCTFontAttributeName: (__bridge id)btLabel.btFont,
+            (id)kCTForegroundColorAttributeName: (id)UIColor.whiteColor.CGColor
+        };
+        NSAttributedString *drawn = [[NSAttributedString alloc]
+            initWithString:btLabel.btText attributes:attributes];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)drawn);
+        if (line) {
+            CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
+            CGFloat lineWidth = (CGFloat)CTLineGetTypographicBounds(
+                line, &ascent, &descent, &leading);
+
+            CGFloat x = 0.0;
+            if (alignment == NSTextAlignmentCenter) {
+                x = floor((size.width - lineWidth) * 0.5);
+            } else if (alignment == NSTextAlignmentRight) {
+                x = floor(size.width - lineWidth);
+            }
+
+            CGFloat topRel = topRelBaseline > 0.0 ? topRelBaseline : font.ascender;
+            CGFloat baseline = floor(size.height - topInset - topRel);
+            CGContextSetTextPosition(context, x, baseline);
+            CTLineDraw(line, context);
+            CFRelease(line);
+        }
+        CGContextRestoreGState(context);
+    } else {
+        CGRect textRect = [label textRectForBounds:label.bounds
+                          limitedToNumberOfLines:1];
+        if (!CGRectIsEmpty(textRect)) {
+            NSMutableParagraphStyle *paragraph = [[NSMutableParagraphStyle alloc] init];
+            paragraph.alignment = alignment;
+
+            if (attributed.length) {
+                NSMutableAttributedString *drawn = [attributed mutableCopy];
+                NSRange fullRange = NSMakeRange(0, drawn.length);
+                [drawn addAttribute:NSForegroundColorAttributeName
+                             value:UIColor.whiteColor
+                             range:fullRange];
+                [drawn addAttribute:NSParagraphStyleAttributeName
+                             value:paragraph
+                             range:fullRange];
+                [drawn drawInRect:textRect];
+            } else {
+                NSDictionary *attributes = @{
+                    NSFontAttributeName: font,
+                    NSForegroundColorAttributeName: UIColor.whiteColor,
+                    NSParagraphStyleAttributeName: paragraph
+                };
+                [text drawInRect:textRect withAttributes:attributes];
+            }
+        }
+    }
+
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+
+    cache.text = text ?: @"";
+    cache.font = font;
+    cache.attributedText = attributed;
+    cache.size = size;
+    cache.alignment = alignment;
+    cache.topInset = topInset;
+    cache.topRelBaseline = topRelBaseline;
+    cache.image = image;
+    return image;
+}
+
+static UIColor *LTGlassOriginalColor(UILabel *label) {
+    if (!label) return nil;
+    UIColor *color = objc_getAssociatedObject(label, kLTGlassTextColorKey);
+    if (!color) color = objc_getAssociatedObject(label, kLTGlassBTColorKey);
+    return [color isKindOfClass:[UIColor class]] ? color : nil;
+}
+
+static void LTGlassStoreTextColor(UILabel *label, UIColor *color) {
+    if (!label || !color || [color isEqual:UIColor.clearColor]) return;
+    objc_setAssociatedObject(label, kLTGlassTextColorKey, color,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LTGlassRemoveLabel(UILabel *label) {
+    if (!label) return;
+
+    LTTimeGlyphGlassView *glass = objc_getAssociatedObject(label, kLTGlassViewKey);
+    if (glass) {
+        [glass removeFromSuperview];
+        objc_setAssociatedObject(label, kLTGlassViewKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    UIColor *textColor = objc_getAssociatedObject(label, kLTGlassTextColorKey);
+    if ([textColor isKindOfClass:[UIColor class]] &&
+        ![label.textColor isEqual:textColor]) {
+        label.textColor = textColor;
+    }
+
+    if ([label isKindOfClass:[BTTimeLabel class]]) {
+        BTTimeLabel *btLabel = (BTTimeLabel *)label;
+        UIColor *btColor = objc_getAssociatedObject(label, kLTGlassBTColorKey);
+        if ([btColor isKindOfClass:[UIColor class]] &&
+            ![btLabel.btColor isEqual:btColor]) {
+            btLabel.btColor = btColor;
+        }
+    }
+}
+
+static void LTGlassSyncLabel(UILabel *label) {
+    if (!label) return;
+
+    if (!gLTGlassEnabled || gLTGlassStrength <= 0.02 || label.hidden) {
+        LTGlassRemoveLabel(label);
+        return;
+    }
+    if (label.bounds.size.width <= 1.0 || label.bounds.size.height <= 1.0) return;
+
+    BOOL customBT = [label isKindOfClass:[BTTimeLabel class]];
+    BTTimeLabel *btLabel = customBT ? (BTTimeLabel *)label : nil;
+    NSString *text = (customBT && btLabel.btText.length) ? btLabel.btText : label.text;
+    if (!text.length && !label.attributedText.length) {
+        LTGlassRemoveLabel(label);
+        return;
+    }
+
+    UIColor *original = LTGlassOriginalColor(label);
+    if (original) {
+        if (customBT) {
+            objc_setAssociatedObject(label, kLTGlassBTColorKey, original,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            LTGlassStoreTextColor(label, original);
+        }
+    }
+
+    // 源文字透明，只保留字形玻璃层；mask 仍由同一文本/字体/几何生成。
+    if (customBT) {
+        btLabel.btColor = UIColor.clearColor;
+    } else {
+        label.textColor = UIColor.clearColor;
+    }
+
+    LTTimeGlyphGlassView *glass = objc_getAssociatedObject(label, kLTGlassViewKey);
+    if (!glass) {
+        glass = [[LTTimeGlyphGlassView alloc] initWithFrame:label.bounds];
+        objc_setAssociatedObject(label, kLTGlassViewKey, glass,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [label addSubview:glass];
+    }
+    glass.frame = label.bounds;
+    glass.strength = gLTGlassStrength;
+    [glass refreshForLabel:label];
+}
+
+static void LTGlassSyncAll(void) {
+    LTGlassSyncLabel(gHourLabel);
+    LTGlassSyncLabel(gMinuteLabel);
+}
+
+static void LTGlassRemoveAll(void) {
+    LTGlassRemoveLabel(gHourLabel);
+    LTGlassRemoveLabel(gMinuteLabel);
+}
+
+static UIColor *LTGlassDisplayColor(UILabel *label) {
+    if (!label) return nil;
+    UIColor *color = LTGlassOriginalColor(label);
+    return color ?: label.textColor;
+}
+
+static void LTGlassSetTimeTextColor(UILabel *label, UIColor *color) {
+    if (!label || !color) return;
+    LTGlassStoreTextColor(label, color);
+    BOOL glassAttached = (objc_getAssociatedObject(label, kLTGlassViewKey) != nil);
+    label.textColor = glassAttached ? UIColor.clearColor : color;
+}
 
 // ===== v36：iOS17 全屏专辑封面/全屏通知模态的确定性状态（三重证据：真机日志+私有头+Designer 逆向）=====
 // 真机 BigTime(7).log 铁证：点音乐封面进入全屏时，锁屏出现 CSFullscreenNotificationView top=0、
@@ -1409,6 +1847,9 @@ static void refreshTexts(void) {
     if (gAltTimeLabel && (gAltTarget == 1 || gAltAnimating) && gHourLabel) {
         LTSetTextIfChanged(gAltTimeLabel, gHourLabel.text);
     }
+
+    // 每分钟文本变化、拆分切换和配置刷新后重建数字字形 mask；静止时缓存命中不重绘。
+    LTGlassSyncAll();
 }
 
 // ===================== 原生视图隐藏（遍历兜底） =====================
@@ -2216,7 +2657,7 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
     gBTLastAppliedAxis = axis;   // 记录当前真实渲染轴，供大封面形变动画取无缝起点
     gHourLabel.font = vf;   // 保留，供诊断日志读取 fontName/lineHeight
     gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
-    gHourLabel.textColor = gBTColor ?: [UIColor whiteColor];
+    LTGlassSetTimeTextColor(gHourLabel, gBTColor ?: [UIColor whiteColor]);
     gHourLabel.textAlignment = NSTextAlignmentCenter;
     gHourLabel.clipsToBounds = NO;
     gHourLabel.backgroundColor = [UIColor clearColor];
@@ -2247,6 +2688,9 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
         if (tl.btText.length == 0) tl.btText = gHourLabel.text ?: @"";
         [tl setNeedsDisplay];
     }
+
+    // HGHT/wdth/wght/字号变化会改变字形 mask；transform 动画由玻璃子视图自动跟随。
+    LTGlassSyncLabel(gHourLabel);
 }
 
 // ===================== 通知 / 音乐播放器出现时：时间高度回缩状态机 =====================
@@ -4221,7 +4665,7 @@ static void LTAltMeasureGeometry(void) {
         if (gColonLabel) {
             gColonLabel.text = @":";
             gColonLabel.font = cf;
-            gColonLabel.textColor = gHourLabel.textColor ?: [UIColor whiteColor];
+            gColonLabel.textColor = LTGlassDisplayColor(gHourLabel) ?: [UIColor whiteColor];
         }
         wColon = BTAltTextWidth(cf, @":");
         if (wColon <= 1.0) wColon = cs * 0.35;
@@ -5682,6 +6126,7 @@ static void applyStyles(void) {
     if (!masterOn) {
         // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
         BTShrinkStopLink();   // 停掉时间2的通知/音乐回缩每帧动画，避免隐藏后空转
+        LTGlassRemoveAll();
         gContainer.hidden = YES;
         restoreNativeTime();
         restoreDateWeekNative();
@@ -5716,6 +6161,13 @@ static void applyStyles(void) {
     gTimeSplit = (gTimeActive == 1 && (readInt(prefs, @"TimeSplit", 0) == 1));
     // 175：时间1 音乐大封面/通知遮挡时切换 compact 横排（默认开启，独立于时间2）
     gTime1Compact = (readInt(prefs, @"Time1Compact", 1) == 1);
+
+    // 数字字形液态玻璃默认关闭；强度 0~100，缺省 65。
+    gLTGlassEnabled = (readInt(prefs, @"GlassEnabled", 0) == 1);
+    CGFloat glassStrengthPct = readFloat(prefs, @"GlassStrength", 65.0);
+    if (glassStrengthPct < 0.0) glassStrengthPct = 0.0;
+    if (glassStrengthPct > 100.0) glassStrengthPct = 100.0;
+    gLTGlassStrength = glassStrengthPct / 100.0;
 
     // 系统原生小组件垂直偏移与锁头位置缩放（不影响自定义标签）
     readWidgetOffsets();
@@ -5838,7 +6290,7 @@ static void applyStyles(void) {
         placeCentered(gHourLabel, hX, hY, hS + 10, containerW);
         gHourLabel.font = resolveTimeLabelFontFile(hFont, hS, hW);
         gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
-        gHourLabel.textColor = hColor;
+        LTGlassSetTimeTextColor(gHourLabel, hColor);
         // 175：缓存时间1 标准布局几何（transform 已归位），供 LTAlt 横排测量与 EXIT 精确恢复
         gLTTimeStdCenter = gHourLabel.center;
         gLTTimeSize = hS;
@@ -5846,7 +6298,7 @@ static void applyStyles(void) {
         if (activeSplit) {
             placeCentered(gMinuteLabel, mX, mY, mS + 10, containerW);
             gMinuteLabel.font = resolveTimeLabelFontFile(mFont, mS, mW);
-            gMinuteLabel.textColor = mColor;
+            LTGlassSetTimeTextColor(gMinuteLabel, mColor);
             gMinuteLabel.layer.affineTransform = CGAffineTransformIdentity;
             gMinuteLabel.hidden = NO;
             // 177：缓存分钟标准布局几何，供 LTAlt 拆分双 label 横排测量与 EXIT 精确恢复
