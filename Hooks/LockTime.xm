@@ -6120,20 +6120,18 @@ static void BTShrinkReset(void) {
 
 // ===================== 样式应用（必须主线程） =====================
 
-// ===================== 187：原生锁屏编辑联动（拉长直拖 + 原生字重/颜色同步） =====================
-// 逆向自参考包 LiquidGlaze 的真实机制并针对 iOS17 / SpringBoard 纯 runtime 重实现（只链系统库）：
-// 1) 原生编辑会话识别：
-//    - hook UIViewController.viewWillAppear:/viewDidDisappear:（基类方法，纯 runtime method_setImplementation），
-//      类继承链名匹配 FontAndColorPicker / FontAndContentStylePicker / PREditor / PosterEditor 等原生编辑/字体面板；
-//    - 0.5s 低频扫描窗口 VC 树可见控制器，双保险确认原生编辑面板仍在前台（避免面板复用 VC 不发 willAppear 漏判）；
-//    - 退出原生编辑（连续确认消失 / 解锁 / 锁屏消失）时一次性持久化拉长/粗细/颜色，恢复常规模式。
-// 2) 拉长：pan 手势挂在锁屏 window 上（绕开 gContainer.userInteractionEnabled=NO 导致子视图手势收不到触摸的 186 根因）。
-//    仅在原生编辑会话激活时响应；触点须在时间字形矩形（外扩约 30pt）内、不在原生面板/UIControl 上、竖向位移占优才识别。
-//    公式对齐参考引擎 resize: 的 newHeight = initial + (curY - dragStartY)（往下拉变长），映射到 HGHT 100~500。
-// 3) 粗细与颜色完全交给原生面板：
-//    - hook CSProminentDisplayViewController 的 *StylingFromTitleStyleConfiguration:* 和 setTextColor:（运行时查方法，存在才 hook），
-//      从下发的 titleStyleConfiguration 中读取 font（CTFontCopyVariation 提取 wght 轴 0x77676874，缺失走 CTFontCopyTraits）
-//      与 color/fontWeight；辅以 0.5s 轮询 titleStyleConfiguration 兜底。
+// ===================== 188：原生锁屏编辑联动（拉长直拖 + 原生字重/颜色同步） =====================
+// 逆向参考 LiquidGlazeClock.dylib 实证机制（纯 runtime method_setImplementation，仅链系统库）：
+// 1) 原生编辑会话：多窗口 VC/view 树扫描 + hook UIViewController 生命周期 + hook PREditorRootViewController 的
+//    updateReticleViewFrames / viewDidLoad（LG 实证 PREditorRootViewController 在原生编辑期被频繁回调）。
+//    独立 0.3s 定时器驱动会话与轮询，不依赖锁屏 gTimer / gLockVisible；退出需持续 3.5s 无编辑器且无样式/手势信号。
+// 2) 字重（LG 核心机制）：原生字重存在原生时间视图 CSProminentTimeView 的字体里，不在 cfg.fontWeight。
+//    读 baseFont（回退 primaryFont / font / 内部 UILabel.font）→ CTFontCopyVariation 的 'wght' tag (0x77676874)，
+//    回退 CTFontCopyTraits 的 weight trait（400 + trait * 800，LG 0x15a70~0x15b48 精确公式，范围 100~1000）。
+//    hook CSProminentTimeView 的 _updateTimeString（LG 实证字重更新链路）+ 0.3s 轮询双通道实时跟随原生粗细面板。
+// 3) 颜色：保持已验证生效的 CSProminentDisplayViewController setTextColor: hook，回调内同步缓存 DC 并顺带刷新字重。
+// 4) 拉长直拖：pan 挂到所有非键盘 window（覆盖原生编辑所在窗口），不再因 UIControl 误杀时间区域触摸；
+//    允许同时识别避免被原生海报手势取消；拖动期间暂停通知碰撞回缩，防止回缩状态机把 HGHT 拉回。
 static void startTimerIfNeeded(void);
 static CGFloat    gLTNativeWeightOverride = -1.0;
 static UIColor   *gLTNativeColorOverride  = nil;
@@ -6141,25 +6139,32 @@ static BOOL       gLTNativeEditActive     = NO;
 static NSTimeInterval gLTNativeEditUntil  = 0.0;
 static NSTimeInterval gLTLastStyleSignalAt = 0.0;
 static NSTimeInterval gLTLastEditorSeenAt = 0.0;
-static NSTimeInterval gLTNativeEditorGoneSince = 0.0;
-static NSTimeInterval gLTLastFeaturePrefsAt = 0.0;
+static NSTimeInterval gLTPanUntil         = 0.0;
+static BOOL       gLTPanActive            = NO;
+static CGFloat    gLTPanStartAxis         = 450.0;
 static BOOL       gLTNativeFeatureEnabled = YES;
-static NSTimeInterval gLTLastEditorVCCacheAt = 0.0;
-static BOOL       gLTLastEditorVCCacheVal  = NO;
+static NSTimeInterval gLTLastFeaturePrefsAt = 0.0;
 static BOOL       gLTNativeHooksInstalled  = NO;
 static NSInteger  gLTNativeTickCounter     = 0;
-static CGFloat    gLTPanStartY   = 0.0;
-static CGFloat    gLTPanStartAxis = 450.0;
-static UILabel   *gLTPillHintLabel = nil;
-static __weak id  gLTLastProminentDC = nil;
-
+static NSTimeInterval gLTLastTickAt        = 0.0;
+static NSTimeInterval gLTLastWeightPollAt  = 0.0;
+static NSTimeInterval gLTLastPanAttachAt   = 0.0;
+static dispatch_source_t gLTNativeTimer    = NULL;
+static UILabel   *gLTPillHintLabel         = nil;
+static __weak id  gLTLastProminentDC       = nil;
+static __weak id  gLTNativeTimeViewCache   = nil;
 static SEL sSelFontWeight = NULL;
 static SEL sSelFont = NULL;
 static SEL sSelColor = NULL;
 static SEL sSelTextColor = NULL;
 static SEL sSelTitleStyleCfg = NULL;
 
-// —— 基础工具（全部 @try/@catch 兜底，绝不因原生对象结构差异抛异常进安全模式） ——
+static void LTEnterNativeEditSession(NSString *reason);
+static void LTExitNativeEditSession(NSString *reason);
+static void LTNativeEditTick(void);
+static void LTAttachNativePanToWindows(void);
+static void LTPillHintHide(void);
+
 static BOOL LTNativeFeatureOn(void) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - gLTLastFeaturePrefsAt < 0.5) return gLTNativeFeatureEnabled;
@@ -6173,18 +6178,20 @@ static BOOL LTNativeFeatureOn(void) {
 static BOOL LTClassObjMatches(Class cls, BOOL isEditorPicker, BOOL isStrictFontPanel) {
     Class c = cls;
     int depth = 0;
-    while (c && depth++ < 10) {
+    while (c && depth++ < 12) {
         const char *cn = class_getName(c);
         if (cn) {
             if (isStrictFontPanel) {
                 if (strstr(cn, "FontAndColorPicker") || strstr(cn, "FontAndContentStylePicker") ||
-                    strstr(cn, "FontPicker") || strstr(cn, "ColorPickerComponent")) return YES;
+                    strstr(cn, "ContentStylePicker") || strstr(cn, "ColorPickerComponent")) return YES;
             }
             if (isEditorPicker) {
                 if (strstr(cn, "FontAndColorPicker") || strstr(cn, "FontAndContentStylePicker") ||
                     strstr(cn, "FontPicker") || strstr(cn, "PREditor") ||
                     strstr(cn, "PosterEditor") || strstr(cn, "CSPosterSwitcher") ||
-                    (strstr(cn, "PRPoster") && strstr(cn, "Edit"))) {
+                    strstr(cn, "ContentStylePicker") || strstr(cn, "ColorPickerComponent") ||
+                    (strstr(cn, "PRPoster") && strstr(cn, "Edit")) ||
+                    (strstr(cn, "Font") && strstr(cn, "Picker"))) {
                     return YES;
                 }
             }
@@ -6197,15 +6204,42 @@ static BOOL LTClassObjMatches(Class cls, BOOL isEditorPicker, BOOL isStrictFontP
 static BOOL LTIsNativeEditorVC(id vc) {
     if (!vc || ![vc isKindOfClass:[UIViewController class]]) return NO;
     UIViewController *v = (UIViewController *)vc;
-    BOOL loaded = NO;
-    @try { loaded = v.isViewLoaded; } @catch (__unused NSException *e) { return NO; }
-    if (!loaded || !v.view || !v.view.window || v.view.hidden) return NO;
-    if (v.view.alpha < 0.05) return NO;
+    @try {
+        if (!v.isViewLoaded || !v.view || !v.view.window || v.view.hidden || v.view.alpha < 0.05) return NO;
+        if (v.view.bounds.size.width < 60.0) return NO;   // 排除 0 宽不可见辅助容器 VC
+    } @catch (__unused NSException *e) { return NO; }
     return LTClassObjMatches([v class], YES, NO);
 }
 
+static NSArray<UIWindow *> *LTVisibleSceneWindows(void) {
+    NSMutableArray<UIWindow *> *arr = [NSMutableArray array];
+    @try {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                if (!w || w.hidden || w.alpha < 0.05) continue;
+                if (![arr containsObject:w]) [arr addObject:w];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return arr;
+}
+
+static void LTLogCandidateEditorClass(Class cls) {
+    if (!cls) return;
+    const char *cn = class_getName(cls);
+    if (!cn) return;
+    if (!strstr(cn, "Picker") && !strstr(cn, "Editor") && !strstr(cn, "Font") && !strstr(cn, "TitleStyle")) return;
+    static NSMutableSet *sLoggedCand = nil;
+    if (!sLoggedCand) sLoggedCand = [NSMutableSet set];
+    NSString *name = [NSString stringWithUTF8String:cn];
+    if ([sLoggedCand containsObject:name]) return;
+    [sLoggedCand addObject:name];
+    writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 未命中过滤的候选类（诊断用，未纳入判定）: %@", name]);
+}
+
 static BOOL LTScanVCTreeForEditor(UIViewController *vc, NSMutableSet *visited, NSInteger depth, NSString **outCls) {
-    if (!vc || depth > 14) return NO;
+    if (!vc || depth > 16) return NO;
     NSValue *pv = [NSValue valueWithPointer:(__bridge const void *)vc];
     if ([visited containsObject:pv]) return NO;
     [visited addObject:pv];
@@ -6214,6 +6248,7 @@ static BOOL LTScanVCTreeForEditor(UIViewController *vc, NSMutableSet *visited, N
             if (outCls) *outCls = NSStringFromClass([vc class]);
             return YES;
         }
+        LTLogCandidateEditorClass([vc class]);
         UIViewController *presented = nil;
         @try { presented = vc.presentedViewController; } @catch (__unused NSException *e) {}
         if (presented && LTScanVCTreeForEditor(presented, visited, depth + 1, outCls)) return YES;
@@ -6226,50 +6261,66 @@ static BOOL LTScanVCTreeForEditor(UIViewController *vc, NSMutableSet *visited, N
     return NO;
 }
 
-static BOOL LTScanVisibleNativeEditor(BOOL allowCache) {
+static BOOL LTScanVisibleNativeEditor(BOOL updateLastSeen) {
+    static NSTimeInterval sScanCacheAt = 0;
+    static BOOL sScanCacheVal = NO;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (allowCache && now - gLTLastEditorVCCacheAt < 0.4) return gLTLastEditorVCCacheVal;
-    gLTLastEditorVCCacheAt = now;
+    if (now - sScanCacheAt < 0.25) {
+        if (sScanCacheVal && updateLastSeen) gLTLastEditorSeenAt = now;
+        return sScanCacheVal;
+    }
+    sScanCacheAt = now;
     BOOL found = NO;
     NSString *clsName = nil;
     @try {
-        UIWindow *win = (UIWindow *)(gHourLabel.window ?: gContainer.window ?: bestDisplayWindow());
-        UIViewController *root = win.rootViewController;
-        if (root) {
+        for (UIWindow *w in LTVisibleSceneWindows()) {
+            if (!w.rootViewController) continue;
             NSMutableSet *visited = [NSMutableSet set];
-            found = LTScanVCTreeForEditor(root, visited, 0, &clsName);
+            if (LTScanVCTreeForEditor(w.rootViewController, visited, 0, &clsName)) {
+                found = YES;
+                break;
+            }
         }
-        if (!found && win) {
-            // 兜底扫描可见 view 树：兼容原生面板直接 addSubview 到容器而不挂 childVC 的实现
-            NSMutableArray *vstack = [NSMutableArray arrayWithObject:win];
-            NSInteger budget = 0;
-            while (vstack.count && budget++ < 600) {
-                UIView *vv = [vstack lastObject];
-                [vstack removeLastObject];
-                if (!vv || vv.hidden || vv.alpha < 0.05) continue;
-                if (LTClassObjMatches([vv class], NO, YES) || (LTClassObjMatches([vv class], YES, NO) && strstr(class_getName([vv class]), "Font"))) {
-                    found = YES;
-                    clsName = NSStringFromClass([vv class]);
-                    break;
+        if (!found) {
+            // 兜底扫描可见 view 树（原生面板若直接挂 view 而不挂 childVC）
+            for (UIWindow *w in LTVisibleSceneWindows()) {
+                NSMutableArray *vstack = [NSMutableArray arrayWithObject:w];
+                NSInteger budget = 0;
+                while (vstack.count && budget++ < 900) {
+                    UIView *vv = [vstack lastObject];
+                    [vstack removeLastObject];
+                    if (!vv || vv.hidden || vv.alpha < 0.05) continue;
+                    if (gContainer && vv == gContainer) continue;
+                    if (LTClassObjMatches([vv class], NO, YES)) {
+                        found = YES;
+                        clsName = NSStringFromClass([vv class]);
+                        break;
+                    }
+                    [vstack addObjectsFromArray:vv.subviews];
                 }
-                [vstack addObjectsFromArray:vv.subviews];
+                if (found) break;
             }
         }
     } @catch (__unused NSException *e) {}
-    gLTLastEditorVCCacheVal = found;
-    if (found && clsName) {
+    sScanCacheVal = found;
+    if (found) {
+        if (updateLastSeen) gLTLastEditorSeenAt = now;
         static NSString *sLastLoggedCls = nil;
-        if (![sLastLoggedCls isEqualToString:clsName]) {
+        if (clsName && ![sLastLoggedCls isEqualToString:clsName]) {
             sLastLoggedCls = [clsName copy];
-            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 检测到原生编辑/字体面板 VC=%@", clsName]);
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 检测到可见原生编辑/面板: %@", clsName]);
         }
     }
     return found;
 }
 
+static BOOL LTNativeEditorCurrentlyVisible(void) {
+    return LTScanVisibleNativeEditor(NO);
+}
+
 static BOOL LTIsNativeEditSessionActive(void) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    return gLTNativeEditActive || now < gLTNativeEditUntil || now - gLTLastEditorSeenAt < 3.0;
+    return (gLTNativeEditActive || now < gLTNativeEditUntil || now - gLTLastEditorSeenAt < 2.5);
 }
 
 static NSString *LTHexStringFromColor(UIColor *c) {
@@ -6304,16 +6355,16 @@ static void LTPillHintShow(NSString *text) {
         gLTPillHintLabel.frame = CGRectMake((cw - w) / 2.0, topY, w, 24.0);
         if (!gLTPillHintLabel.superview) [gContainer addSubview:gLTPillHintLabel];
         [gContainer bringSubviewToFront:gLTPillHintLabel];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LTPillHintHide();
+        });
     } @catch (__unused NSException *e) {}
 }
 
 static void LTPillHintHide(void) {
-    @try {
-        [gLTPillHintLabel removeFromSuperview];
-    } @catch (__unused NSException *e) {}
+    @try { [gLTPillHintLabel removeFromSuperview]; } @catch (__unused NSException *e) {}
 }
 
-// 读取数值型 getter（支持返回 NSNumber* 或 CGFloat/double/float）
 static BOOL LTCallNumericGetter(id obj, SEL sel, double *outVal) {
     if (!obj || !sel || !outVal) return NO;
     Method m = class_getInstanceMethod([obj class], sel);
@@ -6366,8 +6417,11 @@ static uint32_t LTTagFromAxisKey(id key) {
     return 0;
 }
 
-// 逆向实证自 LiquidGlaze（0x15a68~0x15b48）：优先 CTFontCopyVariation 读 'wght'(0x77676874=2003265652) 轴；
-// 读不到再走 CTFontCopyTraits 的 weight trait 映射到连续字重（下限 100）。
+static BOOL LTIsWghtTag(uint32_t t) {
+    return (t == 0x77676874U || t == 0x74686777U);
+}
+
+// 从可变字体提取 wght 轴值（优先 CTFontCopyVariation，其次 fontDescriptor 的 variation 字典，最后 CTFontCopyTraits）。
 static CGFloat LTExtractWghtFromUIFont(UIFont *font) {
     if (!font) return -1.0;
     @try {
@@ -6376,15 +6430,34 @@ static CGFloat LTExtractWghtFromUIFont(UIFont *font) {
         if (vr) {
             NSDictionary *vd = (__bridge NSDictionary *)vr;
             for (id k in vd) {
-                if (LTTagFromAxisKey(k) == 0x77676874U) {
+                if (LTIsWghtTag(LTTagFromAxisKey(k))) {
                     CGFloat v = [[vd objectForKey:k] doubleValue];
                     CFRelease(vr);
                     if (v >= 10.0 && v <= 1000.0) return v;
-                    if (v > 0.0 && v < 10.0) return v * 100.0;
+                    if (v > 0.01 && v < 10.0) {
+                        CGFloat m = v * 1000.0;
+                        return m > 1000.0 ? 1000.0 : m;
+                    }
                     return -1.0;
                 }
             }
             CFRelease(vr);
+        }
+        // 中间兜底：部分系统字体 variation 值存在 fontDescriptor 的 NSCTFontVariationAttribute 里
+        CFTypeRef va = CTFontCopyAttribute(ct, kCTFontVariationAttribute);
+        if (va) {
+            if (CFGetTypeID(va) == CFDictionaryGetTypeID()) {
+                NSDictionary *vd = (__bridge NSDictionary *)va;
+                for (id k in vd) {
+                    if (LTIsWghtTag(LTTagFromAxisKey(k))) {
+                        CGFloat v = [[vd objectForKey:k] doubleValue];
+                        CFRelease(va);
+                        if (v >= 10.0 && v <= 1000.0) return v;
+                        return -1.0;
+                    }
+                }
+            }
+            CFRelease(va);
         }
         CFDictionaryRef tr = CTFontCopyTraits(ct);
         if (tr) {
@@ -6393,7 +6466,8 @@ static CGFloat LTExtractWghtFromUIFont(UIFont *font) {
             CFRelease(tr);
             if (w) {
                 CGFloat trait = [w floatValue];
-                CGFloat mapped = 400.0 + trait * 450.0;
+                // LG 实证公式：400 + trait * 800（LG 反汇编常量 0x4089000000000000 = 800.0）
+                CGFloat mapped = 400.0 + trait * 800.0;
                 if (mapped < 100.0) mapped = 100.0;
                 if (mapped > 1000.0) mapped = 1000.0;
                 return mapped;
@@ -6412,14 +6486,6 @@ static CGFloat LTWeightFromConfig(id cfg) {
         }
         double wnum = 0;
         if (sSelFontWeight && LTCallNumericGetter(cfg, sSelFontWeight, &wnum) && wnum > 0.0) {
-            if (wnum > 0.0 && wnum <= 1.2) {
-                CGFloat m = 100.0 + wnum * 700.0;
-                return m > 1000.0 ? 1000.0 : m;
-            }
-            if (wnum > 1.2 && wnum < 10.0) {
-                CGFloat m = 150.0 + wnum * 85.0;
-                return m > 1000.0 ? 1000.0 : m;
-            }
             if (wnum >= 10.0 && wnum <= 1000.0) return (CGFloat)wnum;
         }
         id fontObj = sSelFont ? LTCallObjectGetter(cfg, sSelFont) : nil;
@@ -6428,6 +6494,76 @@ static CGFloat LTWeightFromConfig(id cfg) {
         }
     } @catch (__unused NSException *e) {}
     return -1.0;
+}
+
+// 从原生时间视图（CSProminentTimeView）读字体：严格按 LG updateFromTimeView: 的 baseFont → primaryFont 顺序，
+// 再补 font 与内部 UILabel.font 兜底（不读我们自绘的 gHourLabel）。
+static UIFont *LTFontFromNativeTimeView(id tv, NSString **outSrc) {
+    if (!tv) return nil;
+    SEL sels[3] = { NSSelectorFromString(@"baseFont"), NSSelectorFromString(@"primaryFont"), sSelFont ? sSelFont : @selector(font) };
+    NSString *names[3] = { @"baseFont", @"primaryFont", @"font" };
+    for (int i = 0; i < 3; i++) {
+        id f = LTCallObjectGetter(tv, sels[i]);
+        if ([f isKindOfClass:[UIFont class]]) {
+            if (outSrc) *outSrc = names[i];
+            return (UIFont *)f;
+        }
+    }
+    @try {
+        if ([tv isKindOfClass:[UIView class]]) {
+            NSMutableArray *stack = [NSMutableArray arrayWithArray:((UIView *)tv).subviews];
+            NSInteger budget = 0;
+            while (stack.count && budget++ < 40) {
+                UIView *v = [stack lastObject];
+                [stack removeLastObject];
+                if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).font) {
+                    if (outSrc) *outSrc = @"subLabel.font";
+                    return ((UILabel *)v).font;
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static BOOL LTViewHasNativeTimeFont(id v) {
+    if (!v || ![v isKindOfClass:[UIView class]]) return NO;
+    @try {
+        UIView *view = (UIView *)v;
+        if (gContainer && (view == gContainer || [view isDescendantOfView:gContainer] || [gContainer isDescendantOfView:view])) return NO;
+        if (gHourLabel && view == gHourLabel) return NO;
+        // 允许 hidden=YES：LockTime 的 dumpAndHideNative 会把原生时间 label 隐藏，但原生编辑面板仍会更新其字体
+        if (!view.window) return NO;
+        if (class_getInstanceMethod([view class], NSSelectorFromString(@"baseFont"))) return YES;
+        if (class_getInstanceMethod([view class], NSSelectorFromString(@"primaryFont"))) return YES;
+        NSString *cn = NSStringFromClass([view class]) ?: @"";
+        if ([cn containsString:@"ProminentTimeView"]) return YES;
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static id LTFindNativeTimeView(void) {
+    id cached = gLTNativeTimeViewCache;
+    if (cached && LTViewHasNativeTimeFont(cached)) return cached;
+    for (UIWindow *w in LTVisibleSceneWindows()) {
+        @try {
+            NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+            NSInteger budget = 0;
+            while (stack.count && budget++ < 1500) {
+                UIView *v = [stack lastObject];
+                [stack removeLastObject];
+                if (!v) continue;
+                if (gContainer && v == gContainer) continue;
+                if (LTViewHasNativeTimeFont(v)) {
+                    gLTNativeTimeViewCache = v;
+                    return v;
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
 }
 
 static UIColor *LTColorFromObjectDeep(id obj, NSInteger depth) {
@@ -6466,9 +6602,12 @@ static void LTReapplyBTVisualNow(void) {
     if (!prefEnabled() || gTimeActive != 2 || !gHourLabel || !gContainer) return;
     @try {
         gAltWeightCur = 0.0;
-        CGFloat axis = gShrinkAnimating ? gShrinkAxis : gBTBaseAxis;
+        gShrinkAnimating = NO;
+        CGFloat axis = gBTBaseAxis;
         if (axis < 100.0) axis = 100.0;
         if (axis > 500.0) axis = 500.0;
+        gShrinkAxis = axis;
+        gShrinkTargetAxis = axis;
         BTApplyTimeLayout(axis, gBTBaseTopY);
         gShrinkLastAppliedAxis = axis;
     } @catch (__unused NSException *e) {}
@@ -6477,8 +6616,16 @@ static void LTReapplyBTVisualNow(void) {
 static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *sourceTag) {
     @try {
         BOOL changed = NO;
-        CGFloat w = LTWeightFromConfig(cfg);
-        if (w > 0.0 && fabs(w - gBTWeight) > 0.8) {
+        // 字重主来源：原生时间视图 baseFont/primaryFont（LG 实证），cfg 仅作兜底
+        CGFloat w = -1.0;
+        NSString *fontSrc = nil;
+        id tv = LTFindNativeTimeView();
+        if (tv) {
+            UIFont *f = LTFontFromNativeTimeView(tv, &fontSrc);
+            w = LTExtractWghtFromUIFont(f);
+        }
+        if (w <= 0.0 && cfg) w = LTWeightFromConfig(cfg);
+        if (w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
             gBTWeight = w;
             gLTNativeWeightOverride = w;
             changed = YES;
@@ -6486,43 +6633,43 @@ static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *
         UIColor *col = directColor ?: LTColorFromConfig(cfg);
         if (col) {
             gLTNativeColorOverride = col;
-            if (!gBTColor || [col hash] != [gBTColor hash]) {
-                // hash 对 UIColor 分量一致时一致；再叠加颜色字符串比较兜底
-                NSString *c1 = LTHexStringFromColor(col);
-                NSString *c2 = LTHexStringFromColor(gBTColor);
-                if (![c1 isEqualToString:c2]) {
-                    gBTColor = col;
-                    changed = YES;
-                }
+            NSString *c1 = LTHexStringFromColor(col);
+            NSString *c2 = LTHexStringFromColor(gBTColor);
+            if (!c1 || ![c1 isEqualToString:c2]) {
+                gBTColor = col;
+                changed = YES;
             }
         }
         if (changed) {
             LTReapplyBTVisualNow();
             static NSTimeInterval sLastLogAt = 0;
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-            if (now - sLastLogAt > 0.5) {
+            if (now - sLastLogAt > 0.35) {
                 sLastLogAt = now;
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] %s 同步原生参数 wght=%.1f color=%@", sourceTag.UTF8String, gBTWeight, LTHexStringFromColor(gBTColor)]);
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] %@ 同步原生参数 wght=%.1f(src=%@) color=%@",
+                          sourceTag ?: @"", gBTWeight, fontSrc ?: @"cfg/trait", LTHexStringFromColor(gBTColor)]);
             }
         }
     } @catch (__unused NSException *e) {}
 }
 
-static void LTPersistBTAllAndNotify(NSString *reason) {
+static void LTPersistNativeParams(NSString *reason) {
     @try {
         CGFloat h = gBTBaseAxis;
         if (h < 100.0) h = 100.0;
         if (h > 500.0) h = 500.0;
-        CGFloat w = gBTWeight > 0 ? gBTWeight : 400.0;
+        CGFloat w = (gLTNativeWeightOverride > 0.0) ? gLTNativeWeightOverride : (gBTWeight > 0 ? gBTWeight : 400.0);
         if (w < 1.0) w = 1.0;
         if (w > 1000.0) w = 1000.0;
+        UIColor *col = gLTNativeColorOverride ?: gBTColor;
         NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
         [prefs setObject:[NSString stringWithFormat:@"%.0f", round(h)] forKey:@"BTHeight"];
         [prefs setObject:[NSString stringWithFormat:@"%.0f", round(w)] forKey:@"BTWeight"];
-        NSString *hex = LTHexStringFromColor(gBTColor);
+        NSString *hex = LTHexStringFromColor(col);
         if (hex) [prefs setObject:hex forKey:@"BTColorHex"];
         [prefs writeToFile:kPrefsPath atomically:YES];
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 退出原生编辑(%@)，已保存 HGHT=%.0f wght=%.0f color=%@", reason ?: @"", h, w, hex ?: @""]);
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 保存原生编辑结果(%@): HGHT=%.0f wght=%.0f color=%@",
+                  reason ?: @"", h, w, hex ?: @""]);
     } @catch (__unused NSException *e) {}
 }
 
@@ -6532,14 +6679,15 @@ static void LTExitNativeEditSession(NSString *reason) {
         return;
     }
     if (!gLTNativeEditActive) return;
-    LTPersistBTAllAndNotify(reason);
+    LTPersistNativeParams(reason);
     gLTNativeEditActive = NO;
     gLTNativeEditUntil = 0.0;
-    gLTNativeEditorGoneSince = 0.0;
+    gLTPanUntil = 0.0;
+    gLTPanActive = NO;
     gLTNativeWeightOverride = -1.0;
     gLTNativeColorOverride = nil;
+    gShrinkEnabled = YES;
     LTPillHintHide();
-    // 通知 applyStyles 重读最终落盘参数，保证时间2 视觉与设置页一致
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
 }
@@ -6553,42 +6701,86 @@ static void LTEnterNativeEditSession(NSString *reason) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     gLTLastEditorSeenAt = now;
     gLTNativeEditUntil = now + 8.0;
-    gLTNativeEditorGoneSince = 0.0;
     BOOL wasActive = gLTNativeEditActive;
     gLTNativeEditActive = YES;
     if (!wasActive) {
+        // 原生编辑期间临时关闭碰撞回缩，防止原生面板被误判成通知/卡片而把拉长轴缩掉
+        gShrinkEnabled = NO;
+        gShrinkAnimating = NO;
+        BTShrinkStopLink();
+        gAltWeightCur = 0.0;
         writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@）", reason ?: @""]);
         LTPillHintShow(@"上下拖动时间改拉长 · 粗细/颜色用原生面板");
+        LTAttachNativePanToWindows();
+        // 进入时打印原生时间视图三种字体 getter 的 wght 对照，真机一次定位字重真实来源
+        id tv0 = LTFindNativeTimeView();
+        if (tv0) {
+            SEL gs[3] = { NSSelectorFromString(@"baseFont"), NSSelectorFromString(@"primaryFont"), @selector(font) };
+            NSString *gn[3] = { @"baseFont", @"primaryFont", @"font" };
+            for (int i = 0; i < 3; i++) {
+                id fobj = LTCallObjectGetter(tv0, gs[i]);
+                if ([fobj isKindOfClass:[UIFont class]]) {
+                    UIFont *uf = (UIFont *)fobj;
+                    writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 原生字体探针 %@ fontName=%@ wght=%.1f lineH=%.1f",
+                              gn[i], uf.fontName ?: @"", LTExtractWghtFromUIFont(uf), uf.lineHeight]);
+                }
+            }
+        } else {
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入时未找到原生时间视图(tv=%d)", tv0 != nil]);
+        }
+        LTApplyNativeWeightAndColor(nil, nil, @"enter-poll");
     }
 }
 
-// —— pan 手势：挂在锁屏 window 上，仅原生编辑会话激活且触点落在时间区域时识别 ——
-static BOOL LTTouchInsideTimeRegion(UIView *touchView, CGPoint locInWin, UIWindow *win) {
-    if (!gHourLabel || !gContainer || !win) return NO;
-    @try {
-        // 触点位于时间 label 可见字形区域（外扩垂直 30pt / 水平全宽减边距）
-        CGRect labelRectInWin = [gHourLabel convertRect:gHourLabel.bounds toView:win];
-        CGFloat glyphH = BTMeasureGlyphHeight(gHourLabel.font);
-        if (glyphH < 40.0) glyphH = gBTSize * 1.2;
-        CGFloat topY = labelRectInWin.origin.y + gBTSize * 0.04;
-        CGRect hit = CGRectMake(8.0, topY - 30.0, labelRectInWin.size.width - 16.0, glyphH + 52.0);
-        if (!CGRectContainsPoint(hit, locInWin)) return NO;
+static id LTCurrentTitleStyleConfig(void) {
+    id dc = gLTLastProminentDC;
+    if (!dc || !sSelTitleStyleCfg) return nil;
+    return LTCallObjectGetter(dc, sSelTitleStyleCfg);
+}
 
-        // 排除原生面板/滑杆/按钮等交互控件子树（保证原生字重滑杆、颜色圆盘、按钮 100% 可用）
-        UIView *v = touchView;
-        int depth = 0;
-        while (v && depth++ < 25) {
-            if (gContainer && (v == gContainer || v == gHourLabel)) break;
-            if ([v isKindOfClass:[UIControl class]]) return NO;
-            const char *cn = class_getName([v class]);
-            if (cn) {
-                if (strstr(cn, "FontAnd") || strstr(cn, "FontPicker") || strstr(cn, "ColorPicker") ||
-                    strstr(cn, "PRFrost") || strstr(cn, "MaterialSlider") || strstr(cn, "MaterialControl") ||
-                    strstr(cn, "NCNotification") || strstr(cn, "ControlCenter")) {
-                    return NO;
-                }
-            }
-            v = v.superview;
+// —— 诊断友好的 hit-test 与日志节流 ——
+static void LTLogPanReject(NSString *why, CGPoint p, CGRect hit, UIWindow *win) {
+    static NSTimeInterval sLastRejectLog = 0;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - sLastRejectLog < 1.0) return;
+    sLastRejectLog = now;
+    writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] pan拒触 win=%@ p=(%.1f,%.1f) hit=(%.0f,%.0f,%.0f,%.0f) 原因=%@",
+              NSStringFromClass([win class]), p.x, p.y, hit.origin.x, hit.origin.y, hit.size.width, hit.size.height, why]);
+}
+
+static BOOL LTPointOnNativeSlider(UIView *touchView, UIWindow *win) {
+    (void)win;
+    UIView *v = touchView;
+    int d = 0;
+    while (v && d++ < 12) {
+        if (gContainer && v == gContainer) return NO;
+        if ([v isKindOfClass:[UISlider class]]) return YES;
+        const char *cn = class_getName([v class]);
+        if (cn && (strstr(cn, "MaterialSlider") || strstr(cn, "MaterialControl") || strstr(cn, "Slider"))) {
+            return YES;
+        }
+        v = v.superview;
+    }
+    return NO;
+}
+
+static BOOL LTTouchInsideTimeRegion(UIView *touchView, CGPoint locInWin, UIWindow *win) {
+    if (!gHourLabel || !win) return NO;
+    @try {
+        CGRect lr = [gHourLabel convertRect:gHourLabel.bounds toView:win];
+        CGFloat gh = BTMeasureGlyphHeight(gHourLabel.font);
+        if (gh < 40.0) gh = gBTSize * 1.1;
+        CGFloat topY = lr.origin.y + gBTSize * 0.04;
+        CGFloat hitW = win.bounds.size.width - 12.0;
+        if (hitW < 120.0) hitW = win.bounds.size.width;
+        CGRect hit = CGRectMake((win.bounds.size.width - hitW) / 2.0, topY - 55.0, hitW, gh + 110.0);
+        if (!CGRectContainsPoint(hit, locInWin)) {
+            LTLogPanReject(@"触点不在时间区域", locInWin, hit, win);
+            return NO;
+        }
+        if (LTPointOnNativeSlider(touchView, win)) {
+            LTLogPanReject(@"触点在滑杆控件", locInWin, hit, win);
+            return NO;
         }
         return YES;
     } @catch (__unused NSException *e) { return NO; }
@@ -6608,54 +6800,71 @@ static void *kLTNativePanAssocKey = &kLTNativePanAssocKey;
     return inst;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
-    if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
-    if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) return NO;
-    if (!LTIsNativeEditSessionActive()) return NO;
+    if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     UIWindow *win = [(UIView *)gr.view isKindOfClass:[UIWindow class]] ? (UIWindow *)gr.view : gr.view.window;
+    CGPoint p = (win && touch) ? [touch locationInView:win] : CGPointZero;
+    if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2 || !gHourLabel) {
+        CGRect dummy = CGRectZero;
+        if (gLTNativeEditActive) LTLogPanReject(@"会话未激活或非时间2", p, dummy, win);
+        return NO;
+    }
     if (!win || !touch) return NO;
-    CGPoint p = [touch locationInView:win];
     return LTTouchInsideTimeRegion(touch.view, p, win);
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
-    UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gr;
-    UIView *v = gr.view ?: gHourLabel.window;
-    if (!v) return NO;
-    CGPoint t = [pan translationInView:v];
-    if (fabs(t.y) < 2.0 && fabs(t.x) < 2.0) return YES;
-    return fabs(t.y) > fabs(t.x);
+    return (gLTNativeEditActive && gTimeActive == 2);
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    // 允许与原生海报/编辑手势同时识别，避免原生手势把我们的拉长 pan 取消（对齐 LG simultaneous 策略）
+    return (gLTNativeEditActive && [gr isKindOfClass:[UIPanGestureRecognizer class]] && gr.delegate == [LTNativePanDelegate shared]) ||
+           (other && [other isKindOfClass:[UIPanGestureRecognizer class]] && other.delegate == [LTNativePanDelegate shared] && gLTNativeEditActive);
 }
 - (void)handlePan:(UIPanGestureRecognizer *)gr {
     UIWindow *win = [(UIView *)gr.view isKindOfClass:[UIWindow class]] ? (UIWindow *)gr.view : gr.view.window;
     if (!win) return;
-    CGFloat curY = [gr locationInView:win].y;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (gr.state == UIGestureRecognizerStateBegan) {
-        gLTPanStartY = curY;
+        if (!gLTNativeEditActive) { gLTNativeEditActive = YES; gShrinkEnabled = NO; }
+        gShrinkAnimating = NO;
+        BTShrinkStopLink();
         gLTPanStartAxis = gBTBaseAxis;
         if (gLTPanStartAxis < 100.0) gLTPanStartAxis = 100.0;
         if (gLTPanStartAxis > 500.0) gLTPanStartAxis = 500.0;
+        gLTPanActive = YES;
+        gLTPanUntil = now + 6.0;
+        gLTLastStyleSignalAt = now;
+        gLTLastEditorSeenAt = now;
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 拖动拉长开始 startHGHT=%.1f (win=%@)", gLTPanStartAxis, NSStringFromClass([win class])]);
     } else if (gr.state == UIGestureRecognizerStateChanged) {
-        CGFloat dy = curY - gLTPanStartY;
+        if (!gLTPanActive) return;
+        CGFloat dy = [gr translationInView:win].y;
         CGFloat newAxis = gLTPanStartAxis + dy * 1.5;
         if (newAxis < 100.0) newAxis = 100.0;
         if (newAxis > 500.0) newAxis = 500.0;
         gBTBaseAxis = newAxis;
         gShrinkAxis = newAxis;
         gShrinkTargetAxis = newAxis;
+        gShrinkAnimating = NO;
+        gLTPanUntil = now + 6.0;
+        gLTLastStyleSignalAt = now;
         LTReapplyBTVisualNow();
+        static NSTimeInterval sLastMoveLog = 0;
+        if (now - sLastMoveLog > 0.25) {
+            sLastMoveLog = now;
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 拖动拉长中 HGHT=%.1f dy=%.1f", newAxis, dy]);
+        }
     } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled || gr.state == UIGestureRecognizerStateFailed) {
-        @try {
-            NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
-            [prefs setObject:[NSString stringWithFormat:@"%.0f", round(gBTBaseAxis)] forKey:@"BTHeight"];
-            [prefs writeToFile:kPrefsPath atomically:YES];
-        } @catch (__unused NSException *e) {}
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 拖动拉长结束 HGHT=%.0f", gBTBaseAxis]);
+        gLTPanActive = NO;
+        LTPersistNativeParams([NSString stringWithFormat:@"pan-end-%ld", (long)gr.state]);
     }
 }
 @end
 
 static void LTAttachPanToWindowIfNeeded(UIWindow *win) {
-    if (!win) return;
+    if (!win || ![(UIView *)win isKindOfClass:[UIWindow class]]) return;
+    const char *cn = class_getName([win class]);
+    if (cn && strstr(cn, "Keyboard")) return;
     if (objc_getAssociatedObject(win, kLTNativePanAssocKey)) return;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[LTNativePanDelegate shared] action:@selector(handlePan:)];
     pan.cancelsTouchesInView = NO;
@@ -6666,87 +6875,104 @@ static void LTAttachPanToWindowIfNeeded(UIWindow *win) {
     pan.delegate = [LTNativePanDelegate shared];
     [win addGestureRecognizer:pan];
     objc_setAssociatedObject(win, kLTNativePanAssocKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] pan 已挂载 window=%@ bounds=%.0fx%.0f hidden=%d",
+              NSStringFromClass([win class]), win.bounds.size.width, win.bounds.size.height, (int)win.hidden]);
 }
 
 static void LTAttachNativePanToWindows(void) {
-    if (!gLTNativeEditActive) return;
     @try {
-        UIWindow *w1 = gHourLabel.window ?: gContainer.window;
-        UIWindow *w2 = bestDisplayWindow();
-        if (w1) LTAttachPanToWindowIfNeeded(w1);
-        if (w2 && w2 != w1) LTAttachPanToWindowIfNeeded(w2);
+        if (gHourLabel.window) LTAttachPanToWindowIfNeeded(gHourLabel.window);
+        for (UIWindow *w in BTAllWindows()) LTAttachPanToWindowIfNeeded(w);
     } @catch (__unused NSException *e) {}
-}
-
-static id LTCurrentTitleStyleConfig(void) {
-    id dc = gLTLastProminentDC;
-    if (!dc || !sSelTitleStyleCfg) return nil;
-    @try {
-        id cfg = LTCallObjectGetter(dc, sSelTitleStyleCfg);
-        return cfg;
-    } @catch (__unused NSException *e) {}
-    return nil;
 }
 
 static void LTNativeEditTick(void) {
-    if (!gLockVisible) {
-        // 容错：进入原生自定编辑时系统偶发发送锁屏消失通知，但原生编辑器仍可见——视为锁屏仍可见并恢复自绘时间与轮询
-        if (LTScanVisibleNativeEditor(NO)) {
-            gLockVisible = YES;
-            if (gContainer) gContainer.hidden = NO;
-            startTimerIfNeeded();
-        } else {
-            if (gLTNativeEditActive) LTExitNativeEditSession(@"tick-lock-hidden");
-            return;
-        }
-    }
-    if (!LTNativeFeatureOn()) {
-        if (gLTNativeEditActive) LTExitNativeEditSession(@"switch-off");
-        return;
-    }
-    BOOL editorVisible = LTScanVisibleNativeEditor(NO);
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-
-    if (editorVisible) {
-        LTEnterNativeEditSession(@"tick-visible");
-        LTAttachNativePanToWindows();
-        // 0.5s 轮询原生 titleStyleConfiguration 兜底字重与颜色同步
-        if (gTimeActive == 2) {
-            id cfg = LTCurrentTitleStyleConfig();
-            if (cfg) LTApplyNativeWeightAndColor(cfg, nil, @"poll-cfg");
-        }
-    } else if (gLTNativeEditActive) {
-        // 原生面板层级过渡可能短暂消失：连续 1.2s 无可见编辑器且无样式信号才真正退出
-        if (now - gLTLastStyleSignalAt < 3.0) {
-            gLTNativeEditorGoneSince = 0.0;
-        } else {
-            if (gLTNativeEditorGoneSince <= 0.0) gLTNativeEditorGoneSince = now;
-            if (now - gLTNativeEditorGoneSince >= 1.2) {
-                LTExitNativeEditSession(@"editor-gone");
+    if ([NSThread isMainThread]) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - gLTLastTickAt < 0.18) return;
+        gLTLastTickAt = now;
+        @try {
+            if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) {
+                if (gLTNativeEditActive) LTExitNativeEditSession(@"feature-or-mode-off");
+                return;
             }
-        }
+            BOOL editorVis = LTScanVisibleNativeEditor(YES);
+            if (gLTNativeEditActive) {
+                gLTNativeEditUntil = now + 8.0;
+                if (editorVis) {
+                    gLTLastEditorSeenAt = now;
+                    // 若原生编辑打开期间锁屏曾误报消失导致容器被隐藏/定时器被停，恢复显示
+                    if (!gLockVisible) {
+                        gLockVisible = YES;
+                        startTimerIfNeeded();
+                    }
+                    if (gContainer && gContainer.hidden) {
+                        gContainer.hidden = NO;
+                        [gContainer.superview bringSubviewToFront:gContainer];
+                        writeLog(@"[NATIVE-EDIT] 原生编辑可见，恢复时间2容器显示");
+                    }
+                }
+                if (now - gLTLastPanAttachAt > 0.6) {
+                    gLTLastPanAttachAt = now;
+                    LTAttachNativePanToWindows();
+                }
+                // 0.3s 轮询原生时间视图字体字重（滑杆拖动时实时跟随）
+                if (now - gLTLastWeightPollAt >= 0.28) {
+                    gLTLastWeightPollAt = now;
+                    LTApplyNativeWeightAndColor(nil, nil, @"poll-timeview");
+                }
+                // 退出条件：持续无可见编辑器 + 无编辑信号 + 不在拖动中
+                BOOL longGone = (now - gLTLastEditorSeenAt > 3.5) &&
+                                (now - gLTLastStyleSignalAt > 4.0) &&
+                                (now > gLTPanUntil) &&
+                                !gLTPanActive;
+                if (longGone) LTExitNativeEditSession(@"editor-gone-confirmed");
+            } else {
+                if (editorVis || (gLTLastEditorSeenAt > 0.0 && now - gLTLastEditorSeenAt < 0.8)) {
+                    LTEnterNativeEditSession(editorVis ? @"tick-scan" : @"recent-editor-signal");
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ LTNativeEditTick(); });
     }
-    (void)gLTNativeTickCounter;
 }
 
-// —— 纯 runtime Hook 实现（不链 CydiaSubstrate/libellekit） ——
+// —— Hook IMP（纯 runtime method_setImplementation） ——
 static IMP sOrigVCViewWillAppear = NULL;
 static IMP sOrigVCViewDidDisappear = NULL;
 static IMP sOrigStylingFromConfig = NULL;
 static IMP sOrigProminentSetTextColor = NULL;
+static IMP sOrigTimeUpdateTimeString = NULL;
+static IMP sOrigPreEditorReticle = NULL;
+static IMP sOrigPreEditorViewDidLoad = NULL;
+
+static void LTSwizzleMethodWithIMP(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    if (!cls || !sel || !newImp || !outOrig) return;
+    // 只替换该类“自身实现”的方法，避免误改父类实现而污染其他兄弟子类
+    unsigned int mc = 0;
+    Method *list = class_copyMethodList(cls, &mc);
+    Method found = NULL;
+    for (unsigned int i = 0; i < mc; i++) {
+        if (method_getName(list[i]) == sel) { found = list[i]; break; }
+    }
+    if (list) free(list);
+    if (!found) return;
+    IMP cur = method_getImplementation(found);
+    if (cur == newImp) return;
+    *outOrig = cur;
+    method_setImplementation(found, newImp);
+}
 
 static void LTHookVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (sOrigVCViewWillAppear) ((void (*)(id, SEL, BOOL))sOrigVCViewWillAppear)(self, _cmd, animated);
-    if (!sOrigVCViewWillAppear) return;
     @try {
         if (LTClassObjMatches([self class], YES, NO)) {
-            // 立即记录一次信号（在 LTEnterNativeEditSession 内还会检查 gTimeActive==2）
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-            gLTNativeEditUntil = now + 8.0;
+            gLTLastEditorSeenAt = now;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
                     LTEnterNativeEditSession(@"vc-willappear");
-                    LTAttachNativePanToWindows();
                 }
             });
         }
@@ -6755,32 +6981,23 @@ static void LTHookVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
 
 static void LTHookVCViewDidDisappear(id self, SEL _cmd, BOOL animated) {
     if (sOrigVCViewDidDisappear) ((void (*)(id, SEL, BOOL))sOrigVCViewDidDisappear)(self, _cmd, animated);
-    @try {
-        if (LTClassObjMatches([self class], YES, NO)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (gLTNativeEditActive && !LTScanVisibleNativeEditor(NO)) {
-                    gLTNativeEditorGoneSince = [[NSDate date] timeIntervalSince1970] - 1.25;
-                }
-            });
-        }
-    } @catch (__unused NSException *e) {}
+    // 退出交给 tick 统一确认（3.5s 无可见编辑器 + 4s 无样式信号），此处绝不立即退出，防面板切换抖动
 }
 
 static void LTHookStylingFromConfig(id self, SEL _cmd, id cfg, id bundleURL, id role) {
     if (sOrigStylingFromConfig) ((void (*)(id, SEL, id, id, id))sOrigStylingFromConfig)(self, _cmd, cfg, bundleURL, role);
     @try {
         if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
-        // 缓存该控制器引用，供 0.5s 轮询读 titleStyleConfiguration
         gLTLastProminentDC = self;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        BOOL inSession = LTIsNativeEditSessionActive() || LTScanVisibleNativeEditor(NO);
-        if (!inSession) return;
+        BOOL alreadyEditing = gLTNativeEditActive || (now - gLTLastEditorSeenAt < 3.0) || LTScanVisibleNativeEditor(NO);
+        if (!alreadyEditing) return;
+        gLTLastStyleSignalAt = now;
+        gLTLastEditorSeenAt = now;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
-            if (!LTIsNativeEditSessionActive() && !LTScanVisibleNativeEditor(NO)) return;
-            gLTLastStyleSignalAt = [[NSDate date] timeIntervalSince1970];
+            if (!gLTNativeEditActive && !LTIsNativeEditSessionActive() && !LTScanVisibleNativeEditor(NO)) return;
             if (!gLTNativeEditActive) LTEnterNativeEditSession(@"styling-callback");
-            LTAttachNativePanToWindows();
             LTApplyNativeWeightAndColor(cfg, nil, @"styling-hook");
         });
     } @catch (__unused NSException *e) {}
@@ -6790,105 +7007,177 @@ static void LTHookProminentSetTextColor(id self, SEL _cmd, UIColor *color) {
     if (sOrigProminentSetTextColor) ((void (*)(id, SEL, UIColor *))sOrigProminentSetTextColor)(self, _cmd, color);
     @try {
         if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn() || !color) return;
-        if (!LTIsNativeEditSessionActive()) return;
+        // 187 缺陷修复：这里必须缓存 self 并刷新编辑存活时间（187 没写 gLTLastProminentDC，导致样式轮询全失效）
+        gLTLastProminentDC = self;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        BOOL alreadyEditing = gLTNativeEditActive || (now - gLTLastEditorSeenAt < 3.0) || LTScanVisibleNativeEditor(NO);
+        if (!alreadyEditing) return;   // 普通锁屏非编辑态的 setTextColor 不进入联动，避免污染常规颜色/字重
+        gLTLastStyleSignalAt = now;
+        gLTLastEditorSeenAt = now;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!LTIsNativeEditSessionActive() || !prefEnabled() || gTimeActive != 2) return;
+            if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
+            if (!gLTNativeEditActive && !LTIsNativeEditSessionActive() && !LTScanVisibleNativeEditor(NO)) return;
+            if (!gLTNativeEditActive) LTEnterNativeEditSession(@"setTextColor");
             LTApplyNativeWeightAndColor(nil, color, @"setTextColor");
         });
     } @catch (__unused NSException *e) {}
 }
 
-static void LTSwizzleMethodWithIMP(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
-    if (!cls || !sel || !newImp || !outOrig) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    IMP cur = method_getImplementation(m);
-    if (cur == newImp) return;
-    *outOrig = cur;
-    method_setImplementation(m, newImp);
+static void LTHookTimeUpdateTimeString(id self, SEL _cmd) {
+    if (sOrigTimeUpdateTimeString) ((void (*)(id, SEL))sOrigTimeUpdateTimeString)(self, _cmd);
+    @try {
+        gLTNativeTimeViewCache = self;
+        if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - gLTLastWeightPollAt < 0.05) return;
+        gLTLastWeightPollAt = now;
+        __weak id weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2) return;
+            id tv = weakSelf ?: LTFindNativeTimeView();
+            NSString *src = nil;
+            UIFont *f = LTFontFromNativeTimeView(tv, &src);
+            CGFloat w = LTExtractWghtFromUIFont(f);
+            if (w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
+                gBTWeight = w;
+                gLTNativeWeightOverride = w;
+                gLTLastStyleSignalAt = [[NSDate date] timeIntervalSince1970];
+                LTReapplyBTVisualNow();
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] _updateTimeString 同步字重 wght=%.1f (src=%@ font=%@)",
+                          w, src ?: @"", f.fontName ?: @""]);
+            }
+        });
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTHookPreEditorReticle(id self, SEL _cmd) {
+    if (sOrigPreEditorReticle) ((void (*)(id, SEL))sOrigPreEditorReticle)(self, _cmd);
+    @try {
+        UIViewController *vc = (UIViewController *)self;
+        if (!vc.isViewLoaded || !vc.view || !vc.view.window) return;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        gLTLastEditorSeenAt = now;
+        if (now - gLTLastWeightPollAt > 0.25 && gLTNativeEditActive) {
+            gLTLastWeightPollAt = now;
+            LTApplyNativeWeightAndColor(nil, nil, @"reticle-poll");
+        }
+        if (!gLTNativeEditActive) {
+            static NSTimeInterval sLastEnterReq = 0;
+            if (now - sLastEnterReq > 0.8) {
+                sLastEnterReq = now;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
+                        LTEnterNativeEditSession(@"reticle-frames");
+                    }
+                });
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTHookPreEditorViewDidLoad(id self, SEL _cmd) {
+    if (sOrigPreEditorViewDidLoad) ((void (*)(id, SEL))sOrigPreEditorViewDidLoad)(self, _cmd);
+    @try {
+        gLTLastEditorSeenAt = [[NSDate date] timeIntervalSince1970];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
+                LTEnterNativeEditSession(@"preeditor-didload");
+            }
+        });
+    } @catch (__unused NSException *e) {}
 }
 
 static void LTNativeLockStateCb(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *info, CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)name; (void)info; (void)userInfo;
-    dispatch_async(dispatch_get_main_queue(), ^{ LTExitNativeEditSession(@"darwin-lockstate"); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 仅当原生编辑器确实不可见且近期无样式/手势信号时才退出，避免原生编辑内的状态通知误杀会话
+        if (!LTNativeEditorCurrentlyVisible() && !gLTPanActive) {
+            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            if (now - gLTLastEditorSeenAt > 2.0 && now - gLTLastStyleSignalAt > 2.5) {
+                LTExitNativeEditSession(@"darwin-lockstate");
+            }
+        }
+    });
+}
+
+static void LTStartNativeTimer(void) {
+    if (gLTNativeTimer) return;
+    gLTNativeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gLTNativeTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                              (int64_t)(0.3 * NSEC_PER_SEC), (int64_t)(0.05 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(gLTNativeTimer, ^{ LTNativeEditTick(); });
+    dispatch_resume(gLTNativeTimer);
 }
 
 static void LTAttachNativeEditIntegration(void) {
-    // 本函数主线程执行；幂等
-    @try {
-        LTAttachNativePanToWindows();
-        if (gLTNativeHooksInstalled) return;
-        gLTNativeHooksInstalled = YES;
+    if ([NSThread isMainThread]) {
+        @try {
+            LTStartNativeTimer();
+            if (gLTNativeEditActive) LTAttachNativePanToWindows();
+            if (gLTNativeHooksInstalled) return;
+            gLTNativeHooksInstalled = YES;
 
-        sSelTitleStyleCfg = NSSelectorFromString(@"titleStyleConfiguration");
-        sSelFont = NSSelectorFromString(@"font");
-        sSelFontWeight = NSSelectorFromString(@"fontWeight");
-        sSelColor = NSSelectorFromString(@"color");
-        sSelTextColor = NSSelectorFromString(@"textColor");
+            sSelTitleStyleCfg = NSSelectorFromString(@"titleStyleConfiguration");
+            sSelFont = NSSelectorFromString(@"font");
+            sSelFontWeight = NSSelectorFromString(@"fontWeight");
+            sSelColor = NSSelectorFromString(@"color");
+            sSelTextColor = NSSelectorFromString(@"textColor");
 
-        // 1) UIViewController 基类 appear/disappear hook
-        Class vcCls = [UIViewController class];
-        LTSwizzleMethodWithIMP(vcCls, @selector(viewWillAppear:), (IMP)LTHookVCViewWillAppear, &sOrigVCViewWillAppear);
-        LTSwizzleMethodWithIMP(vcCls, @selector(viewDidDisappear:), (IMP)LTHookVCViewDidDisappear, &sOrigVCViewDidDisappear);
+            // 1) UIViewController 基类 appear hook（只匹配自身方法列表，UIViewController 自身有 viewWillAppear:）
+            Class vcCls = [UIViewController class];
+            LTSwizzleMethodWithIMP(vcCls, @selector(viewWillAppear:), (IMP)LTHookVCViewWillAppear, &sOrigVCViewWillAppear);
+            LTSwizzleMethodWithIMP(vcCls, @selector(viewDidDisappear:), (IMP)LTHookVCViewDidDisappear, &sOrigVCViewDidDisappear);
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] VC 基类 hook 装配: willAppear=%d didDisappear=%d",
+                      sOrigVCViewWillAppear != NULL, sOrigVCViewDidDisappear != NULL]);
 
-        // 2) CSProminentDisplayViewController：精确/模糊匹配样式下发方法（兼容不同 iOS 版本命名）
-        Class dcCls = NSClassFromString(@"CSProminentDisplayViewController");
-        if (dcCls) {
-            SEL stylingSel = NSSelectorFromString(@"pr_setStylingFromTitleStyleConfiguration:withExtensionBundleURL:forRole:");
-            Method sm = class_getInstanceMethod(dcCls, stylingSel);
-            if (!sm) {
-                unsigned int mc = 0;
-                Method *list = class_copyMethodList(dcCls, &mc);
-                for (unsigned int i = 0; i < mc; i++) {
-                    const char *sn = sel_getName(method_getName(list[i]));
-                    if (sn && strstr(sn, "StylingFromTitleStyleConfiguration")) {
-                        stylingSel = method_getName(list[i]);
-                        sm = list[i];
-                        break;
-                    }
+            // 2) CSProminentDisplayViewController：样式下发 + setTextColor（颜色已验证生效）
+            Class dcCls = NSClassFromString(@"CSProminentDisplayViewController");
+            if (dcCls) {
+                SEL stylingSel = NSSelectorFromString(@"pr_setStylingFromTitleStyleConfiguration:withExtensionBundleURL:forRole:");
+                LTSwizzleMethodWithIMP(dcCls, stylingSel, (IMP)LTHookStylingFromConfig, &sOrigStylingFromConfig);
+                if (sOrigStylingFromConfig) {
+                    writeLog(@"[NATIVE-EDIT] 已 hook 样式下发方法 pr_setStylingFromTitleStyleConfiguration:...");
+                } else {
+                    writeLog(@"[NATIVE-EDIT] StylingFromTitleStyleConfiguration 非本类直接实现，跳过（字重走 timeView 通道）");
                 }
-                if (list) free(list);
-            }
-            if (sm) {
-                sOrigStylingFromConfig = method_getImplementation(sm);
-                method_setImplementation(sm, (IMP)LTHookStylingFromConfig);
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 已 hook 样式下发方法 %@", NSStringFromSelector(stylingSel)]);
+                LTSwizzleMethodWithIMP(dcCls, @selector(setTextColor:), (IMP)LTHookProminentSetTextColor, &sOrigProminentSetTextColor);
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] setTextColor hook=%d", sOrigProminentSetTextColor != NULL]);
             } else {
-                writeLog(@"[NATIVE-EDIT] 未找到 StylingFromTitleStyleConfiguration 方法，字重/颜色走 0.5s 轮询兜底");
+                writeLog(@"[NATIVE-EDIT] CSProminentDisplayViewController 类未找到");
             }
-            SEL stcSel = @selector(setTextColor:);
-            Method stm = class_getInstanceMethod(dcCls, stcSel);
-            if (stm) {
-                LTSwizzleMethodWithIMP(dcCls, stcSel, (IMP)LTHookProminentSetTextColor, &sOrigProminentSetTextColor);
-            }
-            // 缓存 DC 实例引用：从 window VC 树找一次
-            NSMutableArray *allWins = [NSMutableArray array];
-            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-                if ([sc isKindOfClass:[UIWindowScene class]]) {
-                    [allWins addObjectsFromArray:((UIWindowScene *)sc).windows];
-                }
-            }
-            for (UIWindow *w in allWins) {
-                if (!w.rootViewController) continue;
-                NSMutableArray *stack = [NSMutableArray arrayWithObject:w.rootViewController];
-                while (stack.count) {
-                    UIViewController *cur = [stack lastObject];
-                    [stack removeLastObject];
-                    if ([cur isKindOfClass:dcCls]) { gLTLastProminentDC = cur; break; }
-                    [stack addObjectsFromArray:cur.childViewControllers];
-                }
-                if (gLTLastProminentDC) break;
-            }
-        } else {
-            writeLog(@"[NATIVE-EDIT] CSProminentDisplayViewController 类未找到");
-        }
 
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
-            &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
-            CFNotificationSuspensionBehaviorDeliverImmediately);
-        writeLog(@"[NATIVE-EDIT] 原生编辑联动 hook 装配完成（VC 生命周期 + 样式/字重/颜色）");
-    } @catch (__unused NSException *e) {
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] hook 装配异常：%@", e]);
+            // 3) CSProminentTimeView：_updateTimeString（LG 实证原生字重读取触发点）
+            Class tvCls = NSClassFromString(@"CSProminentTimeView");
+            if (tvCls) {
+                LTSwizzleMethodWithIMP(tvCls, NSSelectorFromString(@"_updateTimeString"), (IMP)LTHookTimeUpdateTimeString, &sOrigTimeUpdateTimeString);
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] CSProminentTimeView _updateTimeString hook=%d baseFont=%d primaryFont=%d",
+                          sOrigTimeUpdateTimeString != NULL,
+                          class_getInstanceMethod(tvCls, NSSelectorFromString(@"baseFont")) != NULL,
+                          class_getInstanceMethod(tvCls, NSSelectorFromString(@"primaryFont")) != NULL]);
+            } else {
+                writeLog(@"[NATIVE-EDIT] CSProminentTimeView 类未找到");
+            }
+
+            // 4) PREditorRootViewController：updateReticleViewFrames + viewDidLoad（LG 实证原生编辑会话信号）
+            Class preCls = NSClassFromString(@"PREditorRootViewController");
+            if (preCls) {
+                LTSwizzleMethodWithIMP(preCls, NSSelectorFromString(@"updateReticleViewFrames"), (IMP)LTHookPreEditorReticle, &sOrigPreEditorReticle);
+                LTSwizzleMethodWithIMP(preCls, @selector(viewDidLoad), (IMP)LTHookPreEditorViewDidLoad, &sOrigPreEditorViewDidLoad);
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] PREditorRootViewController reticle=%d didLoad=%d",
+                          sOrigPreEditorReticle != NULL, sOrigPreEditorViewDidLoad != NULL]);
+            } else {
+                writeLog(@"[NATIVE-EDIT] PREditorRootViewController 类未找到");
+            }
+
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+            writeLog(@"[NATIVE-EDIT] v188 原生编辑联动 hook 装配完成（timeView字重 + 多window pan + 独立定时器）");
+        } @catch (__unused NSException *e) {
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] hook 装配异常：%@", e]);
+        }
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ LTAttachNativeEditIntegration(); });
     }
 }
 
@@ -7281,6 +7570,15 @@ static void lockScreenDidAppear(NSString *source) {
 }
 
 static void lockScreenDidDisappear(NSString *source) {
+    if (gLTNativeEditActive && LTNativeEditorCurrentlyVisible()) {
+        writeLog([NSString stringWithFormat:@"[DISAPPEAR] source=%@ (原生编辑器可见，忽略隐藏/退出)", source]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gLockVisible = YES;
+            if (gContainer) gContainer.hidden = NO;
+            startTimerIfNeeded();
+        });
+        return;
+    }
     gLockVisible = NO;
     writeLog([NSString stringWithFormat:@"[DISAPPEAR] source=%@", source]);
     dispatch_async(dispatch_get_main_queue(), ^{
