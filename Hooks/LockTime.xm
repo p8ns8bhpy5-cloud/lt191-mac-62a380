@@ -16,8 +16,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
-#import <Metal/Metal.h>
-#import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -772,706 +770,408 @@ static NSString      *gArtworkLastMediaSig = nil; // 上次锁屏媒体视图摘
 static NSString      *gArtworkLastStructSig = nil; // 上次锁屏顶层结构粗签名（兜底：类名不匹配也能触发 dump）
 static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s）
 
-// ===================== 数字字形液态玻璃（SpringBoard 内 Metal 离屏真折射实现） =====================
-// 参考 Liquid-state（Ai液态玻璃）的字形液态折射公式（squircle 凸面剖面、光线折射、RGB 色散、
-// 菲涅尔高光、边缘/中心渐变染色），但在 SpringBoard 进程内离屏 Metal 渲染生成 UIImage，
-// 不注入 backboardd、不 hook 任何私有 C++ 函数，避免合成器偏移不符导致黑屏/重启。
-// 玻璃视图作为时间 label 子视图（普通 CALayer 显示渲染结果），自动跟随 compact 缩放/平移/alpha。
-static BOOL   gLTGlassEnabled = NO;
-static float  gLTGlassRefraction = 5.0f;     // RefractionScale 0~5（面板 0~100 映射 0~5）
-static float  gLTGlassThickness = 50.0f;     // GlassThickness 0~100
-static float  gLTGlassBezelPoints = 14.0f;   // 边缘宽度 pt（0~40）
-static float  gLTGlassBlurPoints = 3.0f;     // 背景模糊 pt（0~50）
-static float  gLTGlassDispersion = 0.8f;     // DispersionStrength 0~3（面板 0~50 映射 0~3）
-static float  gLTGlassSpecular = 1.0f;       // FresnelGlareStrength 0~1（面板 0~100）
-static float  gLTGlassTintAlpha = 0.15f;     // 白色玻璃染色 alpha 0~0.6（对应参考 #FFFFFF26=0.149）
+// ===================== 数字字形液态玻璃（SpringBoard 单进程近似实现） =====================
+// 只作用于时间1/时间2的数字笔画：CABackdropLayer 捕获锁屏背景，再用与真实时间一致的
+// CoreText/UILabel 字形 alpha 作为 mask。玻璃层作为时间 label 的子视图，自动跟随 compact
+// 横排、缩放、平移和 alpha，不逐帧重建 mask，也不改动已验收的时间几何状态机。
+static BOOL      gLTGlassEnabled = NO;
+static CGFloat   gLTGlassStrength = 0.65;   // 0~1，面板映射到模糊、染色和高光
 
+static UIImage *LTGlyphMaskImageForLabel(UILabel *label);
 
-// C 与 MSL 均平铺纯 float 字段（4 字节自然对齐，无任何 float2/float4 对齐歧义）。
-typedef struct {
-    float resW, resH;
-    float originX, originY;
-    float screenW, screenH;
-    float bezelWidth;
-    float glassThickness;
-    float refractionScale;
-    float refractiveIndex;
-    float dispersionStrength;
-    float fresnelGlareStrength;
-    float centerTintFactor;
-    float tintR, tintG, tintB, tintA;
-} LTGlassUniforms;
-
-static NSString *const kLTGlassShaderSource =
-    @"#include <metal_stdlib>\n"
-    @"using namespace metal;\n"
-    @"struct Uniforms {\n"
-    @"    float resW, resH;\n"
-    @"    float originX, originY;\n"
-    @"    float screenW, screenH;\n"
-    @"    float bezelWidth;\n"
-    @"    float glassThickness;\n"
-    @"    float refractionScale;\n"
-    @"    float refractiveIndex;\n"
-    @"    float dispersionStrength;\n"
-    @"    float fresnelGlareStrength;\n"
-    @"    float centerTintFactor;\n"
-    @"    float tintR, tintG, tintB, tintA;\n"
-    @"};\n"
-    @"struct VertexOut { float4 position [[position]]; };\n"
-    @"vertex VertexOut ltGlassVertex(uint vid [[vertex_id]]) {\n"
-    @"    const float2 p[3] = { float2(-1.0,-1.0), float2(3.0,-1.0), float2(-1.0,3.0) };\n"
-    @"    VertexOut o; o.position = float4(p[vid], 0.0, 1.0); return o;\n"
-    @"}\n"
-    @"float surfaceConvexSquircle(float x) { return pow(1.0 - pow(1.0 - x, 4.0), 0.25); }\n"
-    @"float2 refractRay(float2 normal, float eta) {\n"
-    @"    float cosI = -normal.y;\n"
-    @"    float k = 1.0 - eta * eta * (1.0 - cosI * cosI);\n"
-    @"    if (k < 0.0) return float2(0.0);\n"
-    @"    float sq = sqrt(k);\n"
-    @"    return float2(-(eta * cosI + sq) * normal.x, eta - (eta * cosI + sq) * normal.y);\n"
-    @"}\n"
-    @"float rawRefraction(float br, float gt, float bw, float eta) {\n"
-    @"    float x = clamp(br, 0.05, 0.95);\n"
-    @"    float y = surfaceConvexSquircle(x);\n"
-    @"    float y2 = surfaceConvexSquircle(x + 0.001);\n"
-    @"    float d = (y2 - y) / 0.001;\n"
-    @"    float m = sqrt(d * d + 1.0);\n"
-    @"    float2 n = float2(-d / m, -1.0 / m);\n"
-    @"    float2 r = refractRay(n, eta);\n"
-    @"    if (length(r) < 0.0001 || abs(r.y) < 0.0001) return 0.0;\n"
-    @"    return r.x * (y * bw + gt) / r.y;\n"
-    @"}\n"
-    @"float displacementAtRatio(float br, float gt, float bw, float eta) {\n"
-    @"    float peak = rawRefraction(0.05, gt, bw, eta);\n"
-    @"    if (abs(peak) < 0.0001) return 0.0;\n"
-    @"    float raw = rawRefraction(br, gt, bw, eta);\n"
-    @"    return (raw / peak) * (1.0 - smoothstep(0.0, 1.0, br));\n"
-    @"}\n"
-    @"float fresnelAtRatio(float br, float refractiveIndex) {\n"
-    @"    float x = clamp(br, 0.02, 0.98);\n"
-    @"    float y0 = surfaceConvexSquircle(max(0.001, x - 0.001));\n"
-    @"    float y1 = surfaceConvexSquircle(min(0.999, x + 0.001));\n"
-    @"    float slope = (y1 - y0) / 0.002;\n"
-    @"    float cosTheta = rsqrt(1.0 + slope * slope);\n"
-    @"    float f0Base = (refractiveIndex - 1.0) / (refractiveIndex + 1.0);\n"
-    @"    float f0 = f0Base * f0Base;\n"
-    @"    float grazing = pow(1.0 - clamp(cosTheta, 0.0, 1.0), 5.0);\n"
-    @"    return (f0 + (1.0 - f0) * grazing) * (1.0 - smoothstep(0.0, 1.0, br));\n"
-    @"}\n"
-    @"float dispersionOffsetScale(float channelIndex, float strength) {\n"
-    @"    return 1.0 - (channelIndex - 1.0) * strength;\n"
-    @"}\n"
-    @"fragment float4 ltGlassFragment(VertexOut in [[stage_in]],\n"
-    @"    texture2d<float, access::sample> src [[texture(0)]],\n"
-    @"    texture2d<float, access::sample> glyphMask [[texture(1)]],\n"
-    @"    constant Uniforms &u [[buffer(0)]]) {\n"
-    @"    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
-    @"    uint2 dimensions(src.get_width(), src.get_height());\n"
-    @"    (void)dimensions;\n"
-    @"    float2 uv = in.position.xy / float2(u.resW, u.resH);\n"
-    @"    float maskVal = glyphMask.sample(s, uv).r;\n"
-    @"    if (maskVal < 0.004) return float4(0.0);\n"
-    @"    float bezel = max(1.0, u.bezelWidth);\n"
-    @"    float eta = 1.0 / u.refractiveIndex;\n"
-    @"    float bestDistance = bezel + 1.0;\n"
-    @"    float2 bestDirection = float2(0.0, -1.0);\n"
-    @"    for (int di = 0; di < 12; di++) {\n"
-    @"        float angle = (6.28318530718 * float(di)) / 12.0;\n"
-    @"        float2 cand = float2(cos(angle), sin(angle));\n"
-    @"        float low = 0.0;\n"
-    @"        float high = bezel + 1.0;\n"
-    @"        float probe = 1.0;\n"
-    @"        for (int level = 0; level < 6; level++) {\n"
-    @"            probe = min(probe, bezel);\n"
-    @"            float2 pUV = uv + cand * (probe / float2(u.resW, u.resH));\n"
-    @"            if (glyphMask.sample(s, pUV).r < 0.15) { high = probe; break; }\n"
-    @"            low = probe;\n"
-    @"            probe *= 2.0;\n"
-    @"        }\n"
-    @"        if (high <= bezel) {\n"
-    @"            for (int r = 0; r < 3; r++) {\n"
-    @"                float mid = (low + high) * 0.5;\n"
-    @"                if (glyphMask.sample(s, uv + cand * (mid / float2(u.resW, u.resH))).r < 0.15) high = mid;\n"
-    @"                else low = mid;\n"
-    @"            }\n"
-    @"            if (high < bestDistance) { bestDistance = high; bestDirection = cand; }\n"
-    @"        }\n"
-    @"    }\n"
-    @"    float distFromSide = bestDistance;\n"
-    @"    float2 dir = bestDirection;\n"
-    @"    float bezelRatio = clamp(distFromSide / bezel, 0.0, 1.0);\n"
-    @"    float normDisp = (distFromSide < bezel) ? displacementAtRatio(bezelRatio, u.glassThickness, bezel, eta) : 0.0;\n"
-    @"    float2 dispPx = -dir * normDisp * bezel * u.refractionScale;\n"
-    @"    float2 screenSizePx = float2(max(1.0, u.screenW), max(1.0, u.screenH));\n"
-    @"    float2 baseScreenPx = float2(u.originX, u.originY) + uv * float2(u.resW, u.resH);\n"
-    @"    float2 baseUV = baseScreenPx / screenSizePx;\n"
-    @"    float2 dispUV = dispPx / screenSizePx;\n"
-    @"    float disp = clamp(u.dispersionStrength, 0.0, 20.0);\n"
-    @"    float greenScale = dispersionOffsetScale(1.00, disp);\n"
-    @"    float redScale = dispersionOffsetScale(0.98, disp);\n"
-    @"    float blueScale = dispersionOffsetScale(1.02, disp);\n"
-    @"    float4 gS = src.sample(s, clamp(baseUV + dispUV * greenScale, float2(0.0), float2(1.0)));\n"
-    @"    float4 rS = src.sample(s, clamp(baseUV + dispUV * redScale, float2(0.0), float2(1.0)));\n"
-    @"    float4 bS = src.sample(s, clamp(baseUV + dispUV * blueScale, float2(0.0), float2(1.0)));\n"
-    @"    float3 bg = float3(rS.r, gS.g, bS.b);\n"
-    @"    if (gS.a < 0.01) { bg = float3(0.18, 0.18, 0.20); }\n"
-    @"    float3 tintColor = float3(u.tintR, u.tintG, u.tintB);\n"
-    @"    float bezelTintAlpha = mix(u.tintA * u.centerTintFactor, u.tintA, 1.0 - bezelRatio);\n"
-    @"    float3 outRGB = mix(bg, tintColor, clamp(bezelTintAlpha, 0.0, 1.0));\n"
-    @"    float fresnel = fresnelAtRatio(bezelRatio, u.refractiveIndex);\n"
-    @"    float luminance = dot(outRGB, float3(0.2126, 0.7152, 0.0722));\n"
-    @"    float glare = clamp(fresnel * 0.70 * mix(0.40, 1.0, luminance), 0.0, 0.18) * clamp(u.fresnelGlareStrength, 0.0, 1.0);\n"
-    @"    outRGB = 1.0 - (1.0 - outRGB) * (1.0 - glare);\n"
-    @"    float a = clamp(maskVal, 0.0, 1.0);\n"
-    @"    return float4(outRGB * a, a);\n"
-    @"}\n";
-
-@interface LTGlassMetalEngine : NSObject
-@property (nonatomic, strong) id<MTLDevice> device;
-@property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
-@property (nonatomic, strong) id<MTLTexture> wallpaperTex;
-@property (nonatomic, assign) CGSize wallpaperLogicalSize;
-@property (nonatomic, assign) NSInteger wallpaperGen;
-@property (nonatomic, assign) CGFloat wallpaperBlurUsed;
-@property (nonatomic, assign) NSTimeInterval wallpaperLastTime;
-@property (nonatomic, assign) BOOL ready;
-@property (nonatomic, assign) BOOL initTried;
+@interface LTGlyphMaskCache : NSObject
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic, copy) NSAttributedString *attributedText;
+@property (nonatomic, assign) CGSize size;
+@property (nonatomic, assign) NSTextAlignment alignment;
+@property (nonatomic, assign) CGFloat topInset;
+@property (nonatomic, assign) CGFloat topRelBaseline;
+@property (nonatomic, strong) UIImage *image;
 @end
-@implementation LTGlassMetalEngine
+
+@implementation LTGlyphMaskCache
 @end
-static LTGlassMetalEngine *gLTGlassEngine = nil;
-
-static LTGlassMetalEngine *LTGlassEngine(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        gLTGlassEngine = [[LTGlassMetalEngine alloc] init];
-        gLTGlassEngine.ready = NO;
-        gLTGlassEngine.initTried = NO;
-    });
-    LTGlassMetalEngine *eng = gLTGlassEngine;
-    if (eng.ready) return eng;
-    if (eng.initTried && [[NSDate date] timeIntervalSince1970] - eng.wallpaperLastTime < 5.0) return nil;
-    eng.initTried = YES;
-    eng.wallpaperLastTime = [[NSDate date] timeIntervalSince1970];
-    @try {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) { writeLog(@"[GLASS] MTLCreateSystemDefaultDevice nil"); return nil; }
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:kLTGlassShaderSource options:nil error:&err];
-        if (!lib) { writeLog([NSString stringWithFormat:@"[GLASS] Metal compile err: %@", err.localizedDescription]); return nil; }
-        id<MTLFunction> vf = [lib newFunctionWithName:@"ltGlassVertex"];
-        id<MTLFunction> ff = [lib newFunctionWithName:@"ltGlassFragment"];
-        if (!vf || !ff) { writeLog(@"[GLASS] shader function missing"); return nil; }
-        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-        pd.vertexFunction = vf;
-        pd.fragmentFunction = ff;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!ps) { writeLog([NSString stringWithFormat:@"[GLASS] pipeline err: %@", err.localizedDescription]); return nil; }
-        eng.device = dev;
-        eng.queue = [dev newCommandQueue];
-        eng.pipeline = ps;
-        eng.ready = YES;
-        writeLog(@"[GLASS] Metal engine ready");
-        return eng;
-    } @catch (NSException *e) {
-        writeLog([NSString stringWithFormat:@"[GLASS] init exception: %@", e.reason]);
-        return nil;
-    }
-}
-
-static NSMutableSet<UIWindow *> *LTGlassAllWindows(void) {
-    NSMutableSet<UIWindow *> *wins = [NSMutableSet set];
-    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-        if ([sc respondsToSelector:@selector(windows)]) {
-            for (UIWindow *w in [(id)sc windows]) [wins addObject:w];
-        }
-    }
-    return wins;
-}
-
-// 将全屏壁纸按比例裁剪铺满目标像素画布，生成模糊壁纸纹理供折射采样。
-static id<MTLTexture> LTGlassBuildWallpaperTexture(LTGlassMetalEngine *eng, CGFloat blurPoints) {
-    @try {
-        CGSize screenPts = UIScreen.mainScreen.bounds.size;
-        CGFloat screenScale = UIScreen.mainScreen.scale ?: 2.0;
-        CGFloat screenWpx = screenPts.width * screenScale;
-        CGFloat screenHpx = screenPts.height * screenScale;
-        // 背景纹理用屏幕像素尺寸的 0.5 倍即可（模糊+折射本身柔化，节省内存与带宽）
-        size_t W = (size_t)floor(screenWpx * 0.5);
-        size_t H = (size_t)floor(screenHpx * 0.5);
-        if (W < 32 || H < 32) return nil;
-
-        UIView *wpView = nil;
-        NSInteger bestLevel = INT32_MAX;
-        for (UIWindow *w in LTGlassAllWindows()) {
-            if (w.hidden) continue;
-            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
-            while (stack.count) {
-                UIView *cur = stack.lastObject;
-                [stack removeLastObject];
-                NSString *cn = NSStringFromClass(cur.class);
-                if ([cn containsString:@"Wallpaper"] && cur.frame.size.width >= screenPts.width * 0.8 &&
-                    cur.frame.size.height >= screenPts.height * 0.8) {
-                    if (w.windowLevel <= bestLevel) {
-                        if (w.windowLevel < bestLevel) { bestLevel = w.windowLevel; wpView = cur; }
-                        else if (!wpView) wpView = cur;
-                    }
-                }
-                [stack addObjectsFromArray:cur.subviews];
-            }
-        }
-
-        UIImage *wpShot = nil;
-        CGRect wpScreenFrame = UIScreen.mainScreen.bounds;
-        if (wpView) {
-            @try {
-                wpScreenFrame = [wpView convertRect:wpView.bounds toView:nil];
-                UIGraphicsBeginImageContextWithOptions(wpView.bounds.size, YES, screenScale);
-                [wpView drawViewHierarchyInRect:wpView.bounds afterScreenUpdates:YES];
-                wpShot = UIGraphicsGetImageFromCurrentImageContext();
-                UIGraphicsEndImageContext();
-            } @catch (__unused NSException *e) { wpShot = nil; }
-        }
-
-        // 兜底：壁纸远程图层截图失败时，隐藏自定义时间容器后对锁屏 window 截全屏
-        if (!wpShot || CGImageGetWidth(wpShot.CGImage) == 0) {
-            UIWindow *win = gContainer.window ?: [[LTGlassAllWindows() allObjects] firstObject];
-            if (win) {
-                BOOL wasHidden = gContainer.hidden;
-                gContainer.hidden = YES;
-                UIGraphicsBeginImageContextWithOptions(win.bounds.size, YES, screenScale);
-                [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:YES];
-                UIImage *winShot = UIGraphicsGetImageFromCurrentImageContext();
-                UIGraphicsEndImageContext();
-                gContainer.hidden = wasHidden;
-                wpScreenFrame = UIScreen.mainScreen.bounds;
-                wpShot = winShot;
-            }
-        }
-        if (!wpShot) return nil;
-
-        // 在像素级 BGRA 上下文中先映射壁纸到全屏位置，再做 CoreImage 高斯模糊
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-        CGColorSpaceRelease(cs);
-        if (!ctx) return nil;
-
-        CGFloat ratioX = (CGFloat)W / screenPts.width;
-        CGFloat ratioY = (CGFloat)H / screenPts.height;
-        CGFloat drawX = (wpScreenFrame.origin.x) * ratioX;
-        CGFloat drawY = (wpScreenFrame.origin.y) * ratioY;
-        CGFloat drawW = wpScreenFrame.size.width * ratioX;
-        CGFloat drawH = wpScreenFrame.size.height * ratioY;
-        // CGBitmapContext 默认坐标原点在左下、CGImage 绘制正立，底层 row 0 即图像顶部
-        CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
-        CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)W, (CGFloat)H));
-        CGContextDrawImage(ctx, CGRectMake(drawX, (CGFloat)H - drawY - drawH, drawW, drawH), wpShot.CGImage);
-        CGContextFlush(ctx);
-
-        CGImageRef rawCG = CGBitmapContextCreateImage(ctx);
-        CGContextRelease(ctx);
-        if (!rawCG) return nil;
-
-        CGImageRef finalCG = rawCG;
-        if (blurPoints > 0.05) {
-            @try {
-                CIImage *ci = [CIImage imageWithCGImage:rawCG];
-                CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
-                if (blur) {
-                    [blur setValue:ci forKey:kCIInputImageKey];
-                    [blur setValue:@(blurPoints * ratioX * 0.85) forKey:kCIInputRadiusKey];
-                    CIImage *outCI = blur.outputImage;
-                    if (outCI) {
-                        CIContext *cictx = [CIContext contextWithOptions:nil];
-                        CGImageRef blurred = [cictx createCGImage:outCI fromRect:CGRectMake(0, 0, W, H)];
-                        if (blurred) { finalCG = blurred; }
-                    }
-                }
-            } @catch (__unused NSException *e) {}
-        }
-
-        // 拷贝像素到 CPU 可读区域，填充 MTLTexture
-        size_t byteSize = W * H * 4;
-        uint8_t *buf = (uint8_t *)calloc(1, byteSize);
-        CGColorSpaceRef cs2 = CGColorSpaceCreateDeviceRGB();
-        CGContextRef copyCtx = CGBitmapContextCreate(buf, W, H, 8, W * 4, cs2,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-        CGColorSpaceRelease(cs2);
-        if (copyCtx && finalCG) {
-            CGContextDrawImage(copyCtx, CGRectMake(0, 0, W, H), finalCG);
-        }
-        if (copyCtx) CGContextRelease(copyCtx);
-        CGImageRelease(rawCG);
-        if (finalCG != rawCG) CGImageRelease(finalCG);
-        if (!copyCtx) { free(buf); return nil; }
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-            width:W height:H mipmapped:NO];
-        td.usage = MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModeShared;
-        id<MTLTexture> tex = [eng.device newTextureWithDescriptor:td];
-        if (tex) {
-            [tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:buf bytesPerRow:W * 4];
-        }
-        free(buf);
-        eng.wallpaperLogicalSize = screenPts;
-        return tex;
-    } @catch (NSException *e) {
-        writeLog([NSString stringWithFormat:@"[GLASS] wallpaper tex exception: %@", e.reason]);
-        return nil;
-    }
-}
-
-// 生成带外扩透明 margin 的字形 alpha 纹理（MTLPixelFormatR8Unorm，采样 .r 即字形覆盖率）
-static id<MTLTexture> LTGlassBuildMaskTexture(LTGlassMetalEngine *eng, UILabel *label,
-                                              CGFloat margin, CGFloat scale,
-                                              CGSize *outPixelSize) {
-    CGFloat labelW = label.bounds.size.width;
-    CGFloat labelH = label.bounds.size.height;
-    if (labelW < 2.0 || labelH < 2.0) return nil;
-    CGSize canvasPt = CGSizeMake(labelW + margin * 2.0, labelH + margin * 2.0);
-    UIGraphicsBeginImageContextWithOptions(canvasPt, NO, scale);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
-    [[UIColor whiteColor] setFill];
-    [[UIColor whiteColor] setStroke];
-
-    BOOL isBT = ([label isKindOfClass:[BTTimeLabel class]]) && ((BTTimeLabel *)label).btText.length > 0 && ((BTTimeLabel *)label).btFont != nil;
-    if (isBT) {
-        BTTimeLabel *tl = (BTTimeLabel *)label;
-        NSString *str = tl.btText;
-        UIFont *font = tl.btFont;
-        if (font) {
-            NSDictionary *attrs = @{(id)kCTFontAttributeName: font,
-                                    (id)kCTForegroundColorAttributeName: (__bridge id)[UIColor whiteColor].CGColor};
-            CFAttributedStringRef attr = CFAttributedStringCreate(kCFAllocatorDefault,
-                (__bridge CFStringRef)str, (__bridge CFDictionaryRef)attrs);
-            if (attr) {
-                CTLineRef line = CTLineCreateWithAttributedString(attr);
-                CFRelease(attr);
-                if (line) {
-                    double ascent = 0, descent = 0, leading = 0;
-                    double lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-                    CGFloat w = labelW;
-                    CGFloat x = (w - lineW) * 0.5;
-                    if (label.textAlignment == NSTextAlignmentLeft) x = 0.0;
-                    else if (label.textAlignment == NSTextAlignmentRight) x = w - lineW;
-                    CGFloat topRel = tl.btTopRelBaseline > 0 ? tl.btTopRelBaseline : font.ascender;
-                    CGFloat baselineY = labelH - tl.btTopInBounds - topRel;
-                    CGContextSaveGState(ctx);
-                    CGContextTranslateCTM(ctx, margin, margin + labelH);
-                    CGContextScaleCTM(ctx, 1.0, -1.0);
-                    CGContextSetTextPosition(ctx, (CGFloat)x, (CGFloat)baselineY);
-                    CTLineDraw(line, ctx);
-                    CGContextRestoreGState(ctx);
-                    CFRelease(line);
-                }
-            }
-        }
-    } else {
-        NSAttributedString *srcAttr = label.attributedText;
-        if (srcAttr.length > 0) {
-            NSMutableAttributedString *m = [[NSMutableAttributedString alloc] initWithAttributedString:srcAttr];
-            [m addAttribute:NSForegroundColorAttributeName value:[UIColor whiteColor] range:NSMakeRange(0, m.length)];
-            [m drawInRect:CGRectMake(margin, margin, labelW, labelH)];
-        } else {
-            NSString *txt = label.text ?: @"";
-            NSDictionary *attrs = @{
-                NSFontAttributeName: label.font ?: [UIFont systemFontOfSize:40],
-                NSForegroundColorAttributeName: [UIColor whiteColor]
-            };
-            CGRect tr = [txt boundingRectWithSize:CGSizeMake(labelW, labelH)
-                          options:NSStringDrawingUsesLineFragmentOrigin
-                          attributes:attrs context:nil];
-            CGFloat tx = margin + (labelW - tr.size.width) * 0.5;
-            if (label.textAlignment == NSTextAlignmentLeft || label.textAlignment == NSTextAlignmentNatural) tx = margin;
-            else if (label.textAlignment == NSTextAlignmentRight) tx = margin + labelW - tr.size.width;
-            CGFloat ty = margin + (labelH - tr.size.height) * 0.5;
-            [txt drawAtPoint:CGPointMake(tx, ty) withAttributes:attrs];
-        }
-    }
-
-    CGContextRef bitmapCtx = ctx;
-    uint8_t *base = (uint8_t *)CGBitmapContextGetData(bitmapCtx);
-    size_t bytesPerRow = CGBitmapContextGetBytesPerRow(bitmapCtx);
-    size_t W = (size_t)floor(canvasPt.width * scale);
-    size_t H = (size_t)floor(canvasPt.height * scale);
-    if (!base || W == 0 || H == 0) { UIGraphicsEndImageContext(); return nil; }
-    uint8_t *gray = (uint8_t *)calloc(W * H, 1);
-    for (size_t y = 0; y < H; y++) {
-        const uint8_t *row = base + y * bytesPerRow;
-        uint8_t *dst = gray + y * W;
-        for (size_t x = 0; x < W; x++) {
-            // premultipliedFirst byteOrder32Little: B G R A
-            dst[x] = row[x * 4 + 3];
-        }
-    }
-    UIGraphicsEndImageContext();
-
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-        width:W height:H mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeShared;
-    id<MTLTexture> tex = [eng.device newTextureWithDescriptor:td];
-    if (tex) {
-        [tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:gray bytesPerRow:W];
-    }
-    free(gray);
-    if (outPixelSize) *outPixelSize = CGSizeMake((CGFloat)W, (CGFloat)H);
-    return tex;
-}
 
 @interface LTTimeGlyphGlassView : UIView
-@property (nonatomic, copy) NSString *lastSig;
-@property (nonatomic, assign) NSUInteger renderGen;
-@property (nonatomic, assign) NSTimeInterval lastRenderTime;
-@property (nonatomic, assign) BOOL hasContent;
+@property (nonatomic, weak) UILabel *sourceLabel;
+@property (nonatomic, strong) CALayer *blurLayer;
+@property (nonatomic, strong) CALayer *glyphMaskLayer;
+@property (nonatomic, strong) CAGradientLayer *tintLayer;
+@property (nonatomic, strong) CAGradientLayer *sheenLayer;
+@property (nonatomic, assign) CGFloat strength;
+@property (nonatomic, assign) CGFloat lastBlurRadius;
+- (void)refreshForLabel:(UILabel *)label;
+- (void)applyGlassStyle;
 @end
+
 @implementation LTTimeGlyphGlassView
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        self.userInteractionEnabled = NO;
-        self.backgroundColor = UIColor.clearColor;
-        self.layer.contentsGravity = kCAGravityResize;
-        self.layer.magnificationFilter = kCAFilterLinear;
-        self.layer.minificationFilter = kCAFilterLinear;
-    }
+
++ (Class)layerClass {
+    return NSClassFromString(@"CABackdropLayer") ?: [CALayer class];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = UIColor.clearColor;
+    self.opaque = NO;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _lastBlurRadius = -1.0;
+
+    _glyphMaskLayer = [CALayer layer];
+    _glyphMaskLayer.backgroundColor = UIColor.clearColor.CGColor;
+    _glyphMaskLayer.contentsGravity = kCAGravityCenter;
+    self.layer.mask = _glyphMaskLayer;
+
+    _tintLayer = [CAGradientLayer layer];
+    _tintLayer.startPoint = CGPointMake(0.0, 0.0);
+    _tintLayer.endPoint = CGPointMake(0.0, 1.0);
+    [self.layer addSublayer:_tintLayer];
+
+    _sheenLayer = [CAGradientLayer layer];
+    _sheenLayer.startPoint = CGPointMake(0.0, 0.0);
+    _sheenLayer.endPoint = CGPointMake(1.0, 1.0);
+    [self.layer addSublayer:_sheenLayer];
+
+    [self configureBackdrop];
     return self;
 }
+
+- (void)configureBackdrop {
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    if (!backdropClass) return;
+
+    _blurLayer = [backdropClass layer];
+    _blurLayer.backgroundColor = UIColor.clearColor.CGColor;
+    _blurLayer.masksToBounds = YES;
+    @try {
+        [_blurLayer setValue:@NO forKey:@"layerUsesCoreImageFilters"];
+        [_blurLayer setValue:@YES forKey:@"windowServerAware"];
+        [_blurLayer setValue:[NSString stringWithFormat:
+            @"com.xiaoyu.locktime.glass.%p.blur", self] forKey:@"groupName"];
+        [_blurLayer setValue:@"com.xiaoyu.locktime" forKey:@"groupNamespace"];
+        [_blurLayer setValue:@YES forKey:@"ignoresScreenClip"];
+        [_blurLayer setValue:@0.5 forKey:@"scale"];
+    } @catch (__unused NSException *exception) {
+        _blurLayer = nil;
+        return;
+    }
+    [self.layer insertSublayer:_blurLayer atIndex:0];
+}
+
+static id LTCreateGaussianFilter(CGFloat radius) {
+    if (radius <= 0.0) return nil;
+    Class filterClass = NSClassFromString(@"CAFilter");
+    if (!filterClass) return nil;
+
+    id filter = nil;
+    SEL typeSelector = NSSelectorFromString(@"filterWithType:");
+    if ([filterClass respondsToSelector:typeSelector]) {
+        filter = ((id (*)(Class, SEL, NSString *))objc_msgSend)(
+            filterClass, typeSelector, @"gaussianBlur");
+    }
+    if (!filter) return nil;
+
+    @try {
+        [filter setValue:@(radius) forKey:@"inputRadius"];
+        [filter setValue:@YES forKey:@"inputNormalizeEdges"];
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+    return filter;
+}
+
+- (void)setStrength:(CGFloat)strength {
+    _strength = MAX(0.0, MIN(1.0, strength));
+    [self applyGlassStyle];
+}
+
+- (void)applyGlassStyle {
+    CGFloat s = _strength;
+    if (s <= 0.02) {
+        self.hidden = YES;
+        return;
+    }
+    self.hidden = NO;
+
+    UIColor *source = nil;
+    if (self.sourceLabel) {
+        source = objc_getAssociatedObject(self.sourceLabel, kLTGlassTextColorKey);
+        if (!source) source = objc_getAssociatedObject(self.sourceLabel, kLTGlassBTColorKey);
+    }
+    if (![source isKindOfClass:[UIColor class]]) source = UIColor.whiteColor;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    CGFloat tintTop = 0.10 + 0.16 * s;
+    CGFloat tintBottom = 0.035 + 0.055 * s;
+    _tintLayer.colors = @[
+        (id)[source colorWithAlphaComponent:tintTop].CGColor,
+        (id)[source colorWithAlphaComponent:tintBottom].CGColor
+    ];
+    _tintLayer.locations = @[@0.0, @1.0];
+
+    _sheenLayer.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.10 + 0.20 * s].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.04 + 0.08 * s].CGColor
+    ];
+    _sheenLayer.locations = @[@0.0, @0.48, @1.0];
+
+    CGFloat radius = 3.0 + 15.0 * s;
+    if (_blurLayer && fabs(radius - _lastBlurRadius) > 0.4) {
+        id blur = LTCreateGaussianFilter(radius);
+        if (blur) {
+            _blurLayer.filters = @[blur];
+            _lastBlurRadius = radius;
+        }
+    }
+
+    [CATransaction commit];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _blurLayer.frame = self.bounds;
+    _tintLayer.frame = self.bounds;
+    _sheenLayer.frame = self.bounds;
+    _glyphMaskLayer.frame = self.bounds;
+    [CATransaction commit];
+}
+
+- (void)refreshForLabel:(UILabel *)label {
+    if (!label) return;
+    UIImage *maskImage = LTGlyphMaskImageForLabel(label);
+    if (!maskImage) {
+        self.hidden = YES;
+        return;
+    }
+
+    self.hidden = NO;
+    self.sourceLabel = label;
+    _glyphMaskLayer.frame = self.bounds;
+    _glyphMaskLayer.contentsScale = maskImage.scale;
+    _glyphMaskLayer.contents = (__bridge id)maskImage.CGImage;
+    [self applyGlassStyle];
+}
+
 @end
 
+static BOOL LTGlyphFontEqual(UIFont *left, UIFont *right) {
+    if (left == right) return YES;
+    if (!left || !right) return NO;
+    return CFEqual((__bridge CFTypeRef)left, (__bridge CFTypeRef)right);
+}
+
+static UIImage *LTGlyphMaskImageForLabel(UILabel *label) {
+    if (!label || CGRectIsEmpty(label.bounds)) return nil;
+
+    BOOL customBT = [label isKindOfClass:[BTTimeLabel class]];
+    BTTimeLabel *btLabel = customBT ? (BTTimeLabel *)label : nil;
+    NSString *text = (customBT && btLabel.btText.length) ? btLabel.btText : label.text;
+    UIFont *font = (customBT && btLabel.btFont) ? btLabel.btFont : label.font;
+    NSAttributedString *attributed = (!customBT && label.attributedText.length)
+        ? label.attributedText : nil;
+    if (!text.length && !attributed.length) return nil;
+    if (!font) font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+
+    CGFloat topInset = customBT ? btLabel.btTopInBounds : 0.0;
+    CGFloat topRelBaseline = customBT ? btLabel.btTopRelBaseline : 0.0;
+    CGSize size = label.bounds.size;
+    NSTextAlignment alignment = label.textAlignment;
+
+    LTGlyphMaskCache *cache = objc_getAssociatedObject(label, kLTGlassMaskCacheKey);
+    if (!cache) {
+        cache = [[LTGlyphMaskCache alloc] init];
+        objc_setAssociatedObject(label, kLTGlassMaskCacheKey, cache,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    BOOL sameAttributed = (!attributed && !cache.attributedText) ||
+        [cache.attributedText isEqualToAttributedString:attributed];
+    if (cache.image &&
+        [cache.text isEqualToString:text ?: @""] &&
+        LTGlyphFontEqual(cache.font, font) &&
+        sameAttributed &&
+        CGSizeEqualToSize(cache.size, size) &&
+        cache.alignment == alignment &&
+        fabs(cache.topInset - topInset) < 0.01 &&
+        fabs(cache.topRelBaseline - topRelBaseline) < 0.01) {
+        return cache.image;
+    }
+
+    CGFloat scale = [UIScreen mainScreen].scale ?: 1.0;
+    UIGraphicsBeginImageContextWithOptions(size, NO, scale);
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    if (!context) {
+        UIGraphicsEndImageContext();
+        return nil;
+    }
+
+    CGContextSetFillColorWithColor(context, UIColor.whiteColor.CGColor);
+
+    if (customBT && btLabel.btText.length && btLabel.btFont) {
+        CGContextSaveGState(context);
+        CGContextTranslateCTM(context, 0.0, size.height);
+        CGContextScaleCTM(context, 1.0, -1.0);
+
+        NSDictionary *attributes = @{
+            (id)kCTFontAttributeName: btLabel.btFont,
+            (id)kCTForegroundColorAttributeName: (__bridge id)UIColor.whiteColor.CGColor
+        };
+        NSAttributedString *drawn = [[NSAttributedString alloc]
+            initWithString:btLabel.btText attributes:attributes];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)drawn);
+        if (line) {
+            CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
+            CGFloat lineWidth = (CGFloat)CTLineGetTypographicBounds(
+                line, &ascent, &descent, &leading);
+
+            CGFloat x = 0.0;
+            if (alignment == NSTextAlignmentCenter) {
+                x = floor((size.width - lineWidth) * 0.5);
+            } else if (alignment == NSTextAlignmentRight) {
+                x = floor(size.width - lineWidth);
+            }
+
+            CGFloat topRel = topRelBaseline > 0.0 ? topRelBaseline : font.ascender;
+            CGFloat baseline = floor(size.height - topInset - topRel);
+            CGContextSetTextPosition(context, x, baseline);
+            CTLineDraw(line, context);
+            CFRelease(line);
+        }
+        CGContextRestoreGState(context);
+    } else {
+        CGRect textRect = [label textRectForBounds:label.bounds
+                          limitedToNumberOfLines:1];
+        if (!CGRectIsEmpty(textRect)) {
+            NSMutableParagraphStyle *paragraph = [[NSMutableParagraphStyle alloc] init];
+            paragraph.alignment = alignment;
+
+            if (attributed.length) {
+                NSMutableAttributedString *drawn = [attributed mutableCopy];
+                NSRange fullRange = NSMakeRange(0, drawn.length);
+                [drawn addAttribute:NSForegroundColorAttributeName
+                             value:UIColor.whiteColor
+                             range:fullRange];
+                [drawn addAttribute:NSParagraphStyleAttributeName
+                             value:paragraph
+                             range:fullRange];
+                [drawn drawInRect:textRect];
+            } else {
+                NSDictionary *attributes = @{
+                    NSFontAttributeName: font,
+                    NSForegroundColorAttributeName: UIColor.whiteColor,
+                    NSParagraphStyleAttributeName: paragraph
+                };
+                [text drawInRect:textRect withAttributes:attributes];
+            }
+        }
+    }
+
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+
+    cache.text = text ?: @"";
+    cache.font = font;
+    cache.attributedText = attributed;
+    cache.size = size;
+    cache.alignment = alignment;
+    cache.topInset = topInset;
+    cache.topRelBaseline = topRelBaseline;
+    cache.image = image;
+    return image;
+}
 
 static UIColor *LTGlassOriginalColor(UILabel *label) {
-    UIColor *orig = objc_getAssociatedObject(label, kLTGlassTextColorKey);
-    if (orig) return orig;
-    UIColor *cur = label.textColor;
-    if (cur && cur != UIColor.clearColor) {
-        CGColorRef cg = cur.CGColor;
-        const CGFloat *comps = CGColorGetComponents(cg);
-        size_t n = CGColorGetNumberOfComponents(cg);
-        if (n >= 1 && !(comps[0] == 0 && (n < 4 || comps[n-1] == 0))) return cur;
-    }
-    return nil;
+    if (!label) return nil;
+    UIColor *color = objc_getAssociatedObject(label, kLTGlassTextColorKey);
+    if (!color) color = objc_getAssociatedObject(label, kLTGlassBTColorKey);
+    return [color isKindOfClass:[UIColor class]] ? color : nil;
 }
 
 static void LTGlassStoreTextColor(UILabel *label, UIColor *color) {
     if (!label || !color || [color isEqual:UIColor.clearColor]) return;
-    size_t n = CGColorGetNumberOfComponents(color.CGColor);
-    const CGFloat *c = CGColorGetComponents(color.CGColor);
-    if (n >= 2 && c[n-1] < 0.01) return;
-    if (n == 1 && c[0] < 0.01) return;
-    objc_setAssociatedObject(label, kLTGlassTextColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, kLTGlassTextColorKey, color,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void LTGlassRemoveLabel(UILabel *label) {
     if (!label) return;
+
     LTTimeGlyphGlassView *glass = objc_getAssociatedObject(label, kLTGlassViewKey);
     if (glass) {
-        glass.renderGen++;
         [glass removeFromSuperview];
-        objc_setAssociatedObject(label, kLTGlassViewKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(label, kLTGlassViewKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    UIColor *origColor = objc_getAssociatedObject(label, kLTGlassTextColorKey);
-    label.textColor = origColor ?: (label.textColor ?: UIColor.whiteColor);
+
+    UIColor *textColor = objc_getAssociatedObject(label, kLTGlassTextColorKey);
+    if ([textColor isKindOfClass:[UIColor class]] &&
+        ![label.textColor isEqual:textColor]) {
+        label.textColor = textColor;
+    }
+
     if ([label isKindOfClass:[BTTimeLabel class]]) {
-        UIColor *origBT = objc_getAssociatedObject(label, kLTGlassBTColorKey);
-        if (origBT) ((BTTimeLabel *)label).btColor = origBT;
-        [(BTTimeLabel *)label setNeedsDisplay];
+        BTTimeLabel *btLabel = (BTTimeLabel *)label;
+        UIColor *btColor = objc_getAssociatedObject(label, kLTGlassBTColorKey);
+        if ([btColor isKindOfClass:[UIColor class]] &&
+            ![btLabel.btColor isEqual:btColor]) {
+            btLabel.btColor = btColor;
+        }
     }
-    objc_setAssociatedObject(label, kLTGlassBTColorKey, nil, OBJC_ASSOCIATION_ASSIGN);
-    [label setNeedsDisplay];
 }
 
 static void LTGlassSyncLabel(UILabel *label) {
     if (!label) return;
-    if (!gLTGlassEnabled) {
+
+    if (!gLTGlassEnabled || gLTGlassStrength <= 0.02 || label.hidden) {
         LTGlassRemoveLabel(label);
         return;
     }
-    NSString *text = label.text ?: @"";
-    if ([label isKindOfClass:[BTTimeLabel class]] && ((BTTimeLabel *)label).btText.length > 0) {
-        text = ((BTTimeLabel *)label).btText;
-    }
-    if (label.hidden || label.alpha < 0.02 || text.length == 0 ||
-        label.bounds.size.width < 2.0 || label.bounds.size.height < 2.0 || label.window == nil) {
+    if (label.bounds.size.width <= 1.0 || label.bounds.size.height <= 1.0) return;
+
+    BOOL customBT = [label isKindOfClass:[BTTimeLabel class]];
+    BTTimeLabel *btLabel = customBT ? (BTTimeLabel *)label : nil;
+    NSString *text = (customBT && btLabel.btText.length) ? btLabel.btText : label.text;
+    if (!text.length && !label.attributedText.length) {
         LTGlassRemoveLabel(label);
         return;
     }
-    LTGlassMetalEngine *eng = LTGlassEngine();
-    if (!eng) { LTGlassRemoveLabel(label); return; }
 
-    CGFloat scale = UIScreen.mainScreen.scale ?: 2.0;
-    CGFloat margin = 8.0;
-
-    // 背景壁纸模糊纹理：每 6 秒或模糊参数变化时重抓，抓取失败沿用旧缓存
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (!eng.wallpaperTex || fabs(eng.wallpaperBlurUsed - gLTGlassBlurPoints) > 0.01 || now - eng.wallpaperLastTime > 6.0) {
-        eng.wallpaperLastTime = now;
-        id<MTLTexture> newTex = LTGlassBuildWallpaperTexture(eng, gLTGlassBlurPoints);
-        if (newTex) {
-            eng.wallpaperTex = newTex;
-            eng.wallpaperBlurUsed = gLTGlassBlurPoints;
-            eng.wallpaperGen++;
+    UIColor *original = LTGlassOriginalColor(label);
+    if (original) {
+        if (customBT) {
+            objc_setAssociatedObject(label, kLTGlassBTColorKey, original,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            LTGlassStoreTextColor(label, original);
         }
     }
-    if (!eng.wallpaperTex) { LTGlassRemoveLabel(label); return; }
+
+    // 源文字透明，只保留字形玻璃层；mask 仍由同一文本/字体/几何生成。
+    if (customBT) {
+        btLabel.btColor = UIColor.clearColor;
+    } else {
+        label.textColor = UIColor.clearColor;
+    }
 
     LTTimeGlyphGlassView *glass = objc_getAssociatedObject(label, kLTGlassViewKey);
-    if (!glass || glass.superview != label) {
-        LTGlassRemoveLabel(label);
-        if ([label isKindOfClass:[BTTimeLabel class]]) {
-            UIColor *curBT = ((BTTimeLabel *)label).btColor;
-            size_t n = CGColorGetNumberOfComponents(curBT.CGColor);
-            if (n >= 2 && CGColorGetComponents(curBT.CGColor)[n-1] > 0.05) {
-                objc_setAssociatedObject(label, kLTGlassBTColorKey, curBT, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-        LTGlassStoreTextColor(label, label.textColor);
-        glass = [[LTTimeGlyphGlassView alloc] init];
-        objc_setAssociatedObject(label, kLTGlassViewKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!glass) {
+        glass = [[LTTimeGlyphGlassView alloc] initWithFrame:label.bounds];
+        objc_setAssociatedObject(label, kLTGlassViewKey, glass,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [label addSubview:glass];
     }
-    [label bringSubviewToFront:glass];
-    glass.frame = CGRectMake(-margin, -margin, label.bounds.size.width + margin * 2.0, label.bounds.size.height + margin * 2.0);
-
-    // 原文字设为透明，避免压在玻璃后面重影
-    if ([label isKindOfClass:[BTTimeLabel class]]) {
-        ((BTTimeLabel *)label).btColor = UIColor.clearColor;
-        [label setNeedsDisplay];
-    }
-    label.textColor = UIColor.clearColor;
-
-    CGRect inScreen = [glass convertRect:glass.bounds toCoordinateSpace:UIScreen.mainScreen.coordinateSpace];
-    CGFloat ox = round(inScreen.origin.x * 2.0) * 0.5;
-    CGFloat oy = round(inScreen.origin.y * 2.0) * 0.5;
-
-    CGFloat topInset = 0, topRel = 0;
-    if ([label isKindOfClass:[BTTimeLabel class]]) {
-        BTTimeLabel *tl = (BTTimeLabel *)label;
-        topInset = tl.btTopInBounds;
-        topRel = tl.btTopRelBaseline;
-    }
-    NSString *fontDesc = ([label isKindOfClass:[BTTimeLabel class]] && ((BTTimeLabel *)label).btFont) ?
-        ((BTTimeLabel *)label).btFont.fontName : (label.font.fontName ?: @"");
-    CGFloat fontSize = ([label isKindOfClass:[BTTimeLabel class]] && ((BTTimeLabel *)label).btFont) ?
-        ((BTTimeLabel *)label).btFont.pointSize : (label.font.pointSize ?: 0);
-    NSString *sig = [NSString stringWithFormat:@"%@|%.1f,%.1f|%.2f,%.2f|%.2f,%.2f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%ld",
-        text, label.bounds.size.width, label.bounds.size.height, topInset, topRel,
-        ox, oy, gLTGlassRefraction, gLTGlassThickness, gLTGlassBezelPoints,
-        gLTGlassBlurPoints, gLTGlassDispersion, gLTGlassSpecular, gLTGlassTintAlpha,
-        (long)eng.wallpaperGen];
-    sig = [sig stringByAppendingFormat:@"|%@%.1f", fontDesc, fontSize];
-    if ([sig isEqualToString:glass.lastSig] && glass.hasContent) return;
-
-    // 动画中已有内容时节流（>=70ms 才重渲），并安排收尾精确重绘；无内容立即首渲
-    NSTimeInterval sinceLast = now - glass.lastRenderTime;
-    if (glass.hasContent && sinceLast < 0.07) {
-        NSUInteger gen = ++glass.renderGen;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (glass.superview == label && label.window) {
-                glass.lastSig = nil; // 强制下一拍重算
-                LTGlassSyncLabel(label);
-            }
-            (void)gen;
-        });
-        return;
-    }
-    glass.lastSig = sig;
-    glass.lastRenderTime = now;
-    NSUInteger gen = ++glass.renderGen;
-
-    @try {
-        CGSize texPx = CGSizeZero;
-        id<MTLTexture> maskTex = LTGlassBuildMaskTexture(eng, label, margin, scale, &texPx);
-        if (!maskTex || texPx.width < 2 || texPx.height < 2) { return; }
-        size_t W = (size_t)texPx.width, H = (size_t)texPx.height;
-
-        MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-            width:W height:H mipmapped:NO];
-        od.usage = MTLTextureUsageRenderTarget;
-        od.storageMode = MTLStorageModePrivate;
-        id<MTLTexture> outTex = [eng.device newTextureWithDescriptor:od];
-        id<MTLBuffer> readBuf = [eng.device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
-        if (!outTex || !readBuf) return;
-
-        LTGlassUniforms u;
-        memset(&u, 0, sizeof(u));
-        u.resW = (float)W; u.resH = (float)H;
-        u.originX = (float)(ox * scale); u.originY = (float)(oy * scale);
-        u.screenW = (float)(UIScreen.mainScreen.bounds.size.width * scale);
-        u.screenH = (float)(UIScreen.mainScreen.bounds.size.height * scale);
-        u.bezelWidth = (float)(MAX(1.0, gLTGlassBezelPoints) * scale);
-        u.glassThickness = gLTGlassThickness;
-        u.refractionScale = gLTGlassRefraction;
-        u.refractiveIndex = 1.75f;
-        u.dispersionStrength = gLTGlassDispersion;
-        u.fresnelGlareStrength = gLTGlassSpecular;
-        u.centerTintFactor = 1.0f;
-        u.tintR = 1.0f; u.tintG = 1.0f; u.tintB = 1.0f; u.tintA = gLTGlassTintAlpha;
-
-        id<MTLCommandBuffer> cmd = [eng.queue commandBuffer];
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = outTex;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
-        [enc setRenderPipelineState:eng.pipeline];
-        [enc setFragmentTexture:eng.wallpaperTex atIndex:0];
-        [enc setFragmentTexture:maskTex atIndex:1];
-        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
-
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        [blit copyFromTexture:outTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-            sourceSize:MTLSizeMake(W, H, 1) toBuffer:readBuf destinationOffset:0
-            destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
-        [blit endEncoding];
-
-        __weak LTTimeGlyphGlassView *weakGlass = glass;
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            NSData *imgData = nil;
-            if (cb.status == MTLCommandBufferStatusCompleted && readBuf.contents) {
-                const uint8_t *srcBytes = (const uint8_t *)readBuf.contents;
-                NSMutableData *d = [NSMutableData dataWithLength:W * H * 4];
-                if (d) { memcpy(d.mutableBytes, srcBytes, W * H * 4); imgData = d; }
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LTTimeGlyphGlassView *g = weakGlass;
-                if (!g || gen != g.renderGen || !imgData) return;
-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                void *bufCopy = malloc(W * H * 4);
-                if (!bufCopy) { CGColorSpaceRelease(cs); return; }
-                memcpy(bufCopy, imgData.bytes, W * H * 4);
-                CGContextRef bctx = CGBitmapContextCreate(bufCopy, W, H, 8, W * 4, cs,
-                    kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-                CGColorSpaceRelease(cs);
-                if (bctx) {
-                    CGImageRef cgimg = CGBitmapContextCreateImage(bctx);
-                    CGContextRelease(bctx);
-                    if (cgimg) {
-                        UIImage *img = [UIImage imageWithCGImage:cgimg scale:scale orientation:UIImageOrientationUp];
-                        CGImageRelease(cgimg);
-                        if (g.layer.contents) {
-                            // 避免替换时闪烁
-                        }
-                        g.layer.contentsScale = scale;
-                        g.layer.contents = (__bridge id)img.CGImage;
-                        g.hasContent = YES;
-                    }
-                }
-                free(bufCopy);
-            });
-        }];
-        [cmd commit];
-    } @catch (NSException *e) {
-        writeLog([NSString stringWithFormat:@"[GLASS] render exception: %@", e.reason]);
-    }
+    glass.frame = label.bounds;
+    glass.strength = gLTGlassStrength;
+    [glass refreshForLabel:label];
 }
 
 static void LTGlassSyncAll(void) {
@@ -6419,6 +6119,7 @@ static void BTShrinkReset(void) {
 }
 
 // ===================== 样式应用（必须主线程） =====================
+static void LTAttachTimeLongPress(void);
 static void applyStyles(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ applyStyles(); });
@@ -6466,29 +6167,12 @@ static void applyStyles(void) {
     // 175：时间1 音乐大封面/通知遮挡时切换 compact 横排（默认开启，独立于时间2）
     gTime1Compact = (readInt(prefs, @"Time1Compact", 1) == 1);
 
-    // 数字字形液态玻璃（参考 Ai液态玻璃 Clock 预设）：默认关闭，7 项连续参数滑杆。
+    // 数字字形液态玻璃默认关闭；强度 0~100，缺省 65。
     gLTGlassEnabled = (readInt(prefs, @"GlassEnabled", 0) == 1);
-    float gr = readFloat(prefs, @"GlassRefraction", 100.0f);
-    if (gr < 0.0f) gr = 0.0f; if (gr > 100.0f) gr = 100.0f;
-    gLTGlassRefraction = gr * 5.0f / 100.0f;
-    float gt = readFloat(prefs, @"GlassThickness", 50.0f);
-    if (gt < 0.0f) gt = 0.0f; if (gt > 100.0f) gt = 100.0f;
-    gLTGlassThickness = gt;
-    float gbz = readFloat(prefs, @"GlassBezel", 14.0f);
-    if (gbz < 0.0f) gbz = 0.0f; if (gbz > 40.0f) gbz = 40.0f;
-    gLTGlassBezelPoints = (gbz < 1.0f) ? 1.0f : gbz;
-    float gblur = readFloat(prefs, @"GlassBlur", 3.0f);
-    if (gblur < 0.0f) gblur = 0.0f; if (gblur > 50.0f) gblur = 50.0f;
-    gLTGlassBlurPoints = gblur;
-    float gdsp = readFloat(prefs, @"GlassDispersion", 8.0f);
-    if (gdsp < 0.0f) gdsp = 0.0f; if (gdsp > 50.0f) gdsp = 50.0f;
-    gLTGlassDispersion = gdsp / 10.0f;          // 默认 8 -> 0.8（对齐参考默认 DispersionStrength）
-    float gspc = readFloat(prefs, @"GlassSpecular", 100.0f);
-    if (gspc < 0.0f) gspc = 0.0f; if (gspc > 100.0f) gspc = 100.0f;
-    gLTGlassSpecular = gspc / 100.0f;
-    float gtint = readFloat(prefs, @"GlassTintAlpha", 15.0f);
-    if (gtint < 0.0f) gtint = 0.0f; if (gtint > 60.0f) gtint = 60.0f;
-    gLTGlassTintAlpha = gtint / 100.0f;
+    CGFloat glassStrengthPct = readFloat(prefs, @"GlassStrength", 65.0);
+    if (glassStrengthPct < 0.0) glassStrengthPct = 0.0;
+    if (glassStrengthPct > 100.0) glassStrengthPct = 100.0;
+    gLTGlassStrength = glassStrengthPct / 100.0;
 
     // 系统原生小组件垂直偏移与锁头位置缩放（不影响自定义标签）
     readWidgetOffsets();
@@ -6708,11 +6392,283 @@ static void applyStyles(void) {
     gCustomLabel.font = resolveLabelFont(prefs, @"Custom", cS, cW);
     gCustomLabel.textColor = readHexColor(prefs, @"Custom");
 
+    LTAttachTimeLongPress();
     refreshTexts();
     writeLog([NSString stringWithFormat:
         @"[STYLE] 时间模式=%ld(0关/1时间1/2时间2) 拆分=%d 日期星期=%d 农历=%d 日期星期EN=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
         (long)gTimeActive, gTimeSplit, gDateWeekEnabled, gLunarEnabled,
         gDateWeekEnglish, gLockX, gLockY, gLockScale]);
+}
+
+// ===================== 锁屏长按时间：原生风格「拉长 / 粗细」快捷调节 =====================
+// 长按时间数字 0.45s 弹出底部仿原生锁屏编辑的半透明圆角面板（原生 UISlider）。
+// 拖动实时更新 gBTBaseAxis / gBTWeight 并调 BTApplyTimeLayout 预览（不打断回缩状态机），
+// 松手或关闭面板时写入 plist 并广播 prefschanged 持久化。不 hook 原生锁屏编辑控制器，零安全模式风险。
+static CGFloat LTAdjustCurHeight = 450.0f;
+static CGFloat LTAdjustCurWeight = 400.0f;
+static id gLTActiveTuneVCHolder = nil;
+@class LTTunePanelVC;
+#define gLTActiveTuneVC ((LTTunePanelVC *)gLTActiveTuneVCHolder)
+static void LTWriteBTAxisPrefs(CGFloat h, CGFloat w) {
+    NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
+    [prefs setObject:[NSString stringWithFormat:@"%.0f", round(h)] forKey:@"BTHeight"];
+    [prefs setObject:[NSString stringWithFormat:@"%.0f", round(w)] forKey:@"BTWeight"];
+    [prefs writeToFile:kPrefsPath atomically:YES];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
+}
+
+@interface LTTunePanelVC : UIViewController
+@property (nonatomic, strong) UIWindow *overlayWindow;
+@property (nonatomic, strong) UILabel *heightValLabel;
+@property (nonatomic, strong) UILabel *weightValLabel;
+@property (nonatomic, strong) UISlider *heightSlider;
+@property (nonatomic, strong) UISlider *weightSlider;
+@property (nonatomic, assign) NSTimeInterval lastPreviewTime;
+- (void)lt_dismiss;
+@end
+
+@implementation LTTunePanelVC
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskPortrait;
+}
+- (BOOL)prefersStatusBarHidden { return YES; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
+
+    UIControl *backdrop = [[UIControl alloc] initWithFrame:self.view.bounds];
+    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
+    [backdrop addTarget:self action:@selector(lt_dismiss) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backdrop];
+
+    CGFloat sw = self.view.bounds.size.width;
+    CGFloat sh = self.view.bounds.size.height;
+    CGFloat pw = sw - 36.0f;
+    BOOL time2Active = (gTimeActive == 2);
+    CGFloat ph = time2Active ? 198.0f : 224.0f;
+    CGRect frame = CGRectMake(18.0f, sh - ph - 36.0f, pw, ph);
+
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial];
+    UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    effectView.frame = frame;
+    effectView.layer.cornerRadius = 28.0f;
+    effectView.layer.masksToBounds = YES;
+    effectView.layer.borderWidth = 0.5f;
+    effectView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    [self.view addSubview:effectView];
+    UIView *content = effectView.contentView;
+
+    effectView.transform = CGAffineTransformMakeTranslation(0, 40.0f);
+    effectView.alpha = 0.0f;
+    [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        effectView.transform = CGAffineTransformIdentity;
+        effectView.alpha = 1.0f;
+    } completion:nil];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(22, 16, 140, 24)];
+    title.text = @"字形调节";
+    title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    title.textColor = UIColor.whiteColor;
+    [content addSubview:title];
+
+    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    doneBtn.frame = CGRectMake(pw - 86, 14, 64, 28);
+    [doneBtn setTitle:@"完成" forState:UIControlStateNormal];
+    [doneBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    doneBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    doneBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    doneBtn.layer.cornerRadius = 14.0f;
+    doneBtn.clipsToBounds = YES;
+    [doneBtn addTarget:self action:@selector(lt_dismiss) forControlEvents:UIControlEventTouchUpInside];
+    [content addSubview:doneBtn];
+
+    CGFloat baseY = 50.0f;
+    if (!time2Active) {
+        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(22, 42, pw - 44, 22)];
+        hint.text = @"当前为时间1，参数保存后作用于时间2";
+        hint.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
+        hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+        [content addSubview:hint];
+        baseY = 74.0f;
+    }
+
+    UILabel *hTitle = [[UILabel alloc] initWithFrame:CGRectMake(22, baseY, 160, 20)];
+    hTitle.text = @"拉长（HGHT）";
+    hTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    hTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.9];
+    [content addSubview:hTitle];
+
+    self.heightValLabel = [[UILabel alloc] initWithFrame:CGRectMake(pw - 102, baseY, 80, 20)];
+    self.heightValLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+    self.heightValLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.9];
+    self.heightValLabel.textAlignment = NSTextAlignmentRight;
+    [content addSubview:self.heightValLabel];
+
+    self.heightSlider = [[UISlider alloc] initWithFrame:CGRectMake(20, baseY + 22, pw - 40, 28)];
+    self.heightSlider.minimumValue = 100.0f;
+    self.heightSlider.maximumValue = 500.0f;
+    self.heightSlider.value = (float)LTAdjustCurHeight;
+    self.heightSlider.continuous = YES;
+    self.heightSlider.minimumTrackTintColor = UIColor.whiteColor;
+    self.heightSlider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.25];
+    [self.heightSlider addTarget:self action:@selector(lt_heightChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.heightSlider addTarget:self action:@selector(lt_sliderEnded) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    [content addSubview:self.heightSlider];
+
+    CGFloat row2Y = baseY + 60.0f;
+    UILabel *wTitle = [[UILabel alloc] initWithFrame:CGRectMake(22, row2Y, 160, 20)];
+    wTitle.text = @"粗细（wght）";
+    wTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    wTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.9];
+    [content addSubview:wTitle];
+
+    self.weightValLabel = [[UILabel alloc] initWithFrame:CGRectMake(pw - 102, row2Y, 80, 20)];
+    self.weightValLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+    self.weightValLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.9];
+    self.weightValLabel.textAlignment = NSTextAlignmentRight;
+    [content addSubview:self.weightValLabel];
+
+    self.weightSlider = [[UISlider alloc] initWithFrame:CGRectMake(20, row2Y + 22, pw - 40, 28)];
+    self.weightSlider.minimumValue = 1.0f;
+    self.weightSlider.maximumValue = 1000.0f;
+    self.weightSlider.value = (float)LTAdjustCurWeight;
+    self.weightSlider.continuous = YES;
+    self.weightSlider.minimumTrackTintColor = UIColor.whiteColor;
+    self.weightSlider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.25];
+    [self.weightSlider addTarget:self action:@selector(lt_weightChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.weightSlider addTarget:self action:@selector(lt_sliderEnded) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    [content addSubview:self.weightSlider];
+
+    self.heightValLabel.text = [NSString stringWithFormat:@"%.0f", round(LTAdjustCurHeight)];
+    self.weightValLabel.text = [NSString stringWithFormat:@"%.0f", round(LTAdjustCurWeight)];
+}
+
+- (void)lt_applyPreviewNow {
+    CGFloat h = (CGFloat)round(self.heightSlider.value);
+    CGFloat w = (CGFloat)round(self.weightSlider.value);
+    LTAdjustCurHeight = h;
+    LTAdjustCurWeight = w;
+    self.heightValLabel.text = [NSString stringWithFormat:@"%.0f", h];
+    self.weightValLabel.text = [NSString stringWithFormat:@"%.0f", w];
+
+    gBTBaseAxis = h;
+    gBTWeight = w;
+    if (!gShrinkAnimating) {
+        gShrinkAxis = h;
+        gShrinkTargetAxis = h;
+        gShrinkLastAppliedAxis = -1.0;
+    }
+    if (gTimeActive == 2 && gHourLabel && !gHourLabel.hidden) {
+        CGFloat renderAxis = gShrinkAnimating ? gShrinkAxis : h;
+        BTApplyTimeLayout(renderAxis, gBTBaseTopY);
+        gShrinkLastAppliedAxis = renderAxis;
+    }
+}
+
+- (void)lt_heightChanged:(UISlider *)s {
+    (void)s;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    self.heightValLabel.text = [NSString stringWithFormat:@"%.0f", round(self.heightSlider.value)];
+    if (now - self.lastPreviewTime < 0.03) return;
+    self.lastPreviewTime = now;
+    [self lt_applyPreviewNow];
+}
+- (void)lt_weightChanged:(UISlider *)s {
+    (void)s;
+    [self lt_applyPreviewNow];
+}
+- (void)lt_sliderEnded {
+    LTWriteBTAxisPrefs(LTAdjustCurHeight, LTAdjustCurWeight);
+}
+
+- (void)lt_dismiss {
+    LTWriteBTAxisPrefs(LTAdjustCurHeight, LTAdjustCurWeight);
+    [UIView animateWithDuration:0.20 animations:^{
+        self.view.alpha = 0.0f;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        self.overlayWindow.hidden = YES;
+        self.overlayWindow.rootViewController = nil;
+        self.overlayWindow = nil;
+        if (gLTActiveTuneVCHolder == self) gLTActiveTuneVCHolder = nil;
+    }];
+}
+@end
+
+static void *kLTTuneGestureKey = &kLTTuneGestureKey;
+
+static void LTTuneLockStateCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *info, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)info; (void)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gLTActiveTuneVC) [gLTActiveTuneVC lt_dismiss];
+    });
+}
+
+@interface LTTuneGestureTarget : NSObject
++ (instancetype)shared;
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr;
+@end
+@implementation LTTuneGestureTarget
++ (instancetype)shared {
+    static LTTuneGestureTarget *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[LTTuneGestureTarget alloc] init]; });
+    return inst;
+}
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    static BOOL lockObsRegistered = NO;
+    if (!lockObsRegistered) {
+        lockObsRegistered = YES;
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+            &LTTuneLockStateCallback, CFSTR("com.apple.springboard.lockstate"), NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+    if (!prefEnabled() || gTimeActive == 0) return;
+    if (gLTActiveTuneVC) { [gLTActiveTuneVC lt_dismiss]; return; }
+
+    LTAdjustCurHeight = gBTBaseAxis > 0 ? gBTBaseAxis : 450.0f;
+    LTAdjustCurWeight = gBTWeight > 0 ? gBTWeight : 400.0f;
+
+    UIWindowScene *scene = gContainer.window.windowScene;
+    if (!scene) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+        }
+    }
+    if (!scene) return;
+
+    LTTunePanelVC *vc = [[LTTunePanelVC alloc] init];
+    UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
+    win.frame = UIScreen.mainScreen.bounds;
+    win.windowLevel = UIWindowLevelStatusBar + 15.0f;
+    win.backgroundColor = UIColor.clearColor;
+    win.rootViewController = vc;
+    vc.overlayWindow = win;
+    vc.view.frame = win.bounds;
+
+    gLTActiveTuneVCHolder = vc;
+    win.hidden = NO;
+}
+@end
+
+static void LTAttachTimeLongPressToLabel(UILabel *label) {
+    if (!label) return;
+    label.userInteractionEnabled = YES;
+    if (objc_getAssociatedObject(label, kLTTuneGestureKey)) return;
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[LTTuneGestureTarget shared] action:@selector(handleLongPress:)];
+    lp.minimumPressDuration = 0.45;
+    lp.cancelsTouchesInView = NO;
+    [label addGestureRecognizer:lp];
+    objc_setAssociatedObject(label, kLTTuneGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LTAttachTimeLongPress(void) {
+    LTAttachTimeLongPressToLabel(gHourLabel);
+    LTAttachTimeLongPressToLabel(gMinuteLabel);
 }
 
 // ===================== 定时器（GCD，仅锁屏可见时运行，主线程队列） =====================

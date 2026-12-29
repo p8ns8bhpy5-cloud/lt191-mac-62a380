@@ -268,7 +268,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footer</key>
-			<string>真折射液态玻璃：采样锁屏壁纸，对字形边缘做曲面折射、RGB 色散与菲涅尔高光。默认对齐参考 Ai液态玻璃时钟预设，参数拖动实时生效。</string>
+			<string>作用于时间数字字形的玻璃模糊、高光与染色强度；关闭后恢复原时间样式。</string>
 			<key>footerText</key>
 			<string>仅作用于时间数字字形；强度越高，模糊、高光与染色越明显。关闭后恢复原时间样式。</string>
 			<key>label</key>
@@ -288,135 +288,15 @@
 			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>default</key>
-			<integer>100</integer>
+			<integer>65</integer>
 			<key>isContinuous</key>
 			<true/>
 			<key>key</key>
-			<string>GlassRefraction</string>
+			<string>GlassStrength</string>
 			<key>label</key>
-			<string>折射强度</string>
+			<string>玻璃强度</string>
 			<key>max</key>
 			<integer>100</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>50</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassThickness</string>
-			<key>label</key>
-			<string>玻璃厚度</string>
-			<key>max</key>
-			<integer>100</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>14</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassBezel</string>
-			<key>label</key>
-			<string>边缘曲率宽度</string>
-			<key>max</key>
-			<integer>40</integer>
-			<key>min</key>
-			<integer>1</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>8</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassDispersion</string>
-			<key>label</key>
-			<string>色散强度</string>
-			<key>max</key>
-			<integer>50</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>3</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassBlur</string>
-			<key>label</key>
-			<string>背景模糊</string>
-			<key>max</key>
-			<integer>50</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>100</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassSpecular</string>
-			<key>label</key>
-			<string>边缘高光</string>
-			<key>max</key>
-			<integer>100</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>showValue</key>
-			<true/>
-			<key>step</key>
-			<real>1.0</real>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<integer>15</integer>
-			<key>isContinuous</key>
-			<true/>
-			<key>key</key>
-			<string>GlassTintAlpha</string>
-			<key>label</key>
-			<string>玻璃白雾浓度</string>
-			<key>max</key>
-			<integer>60</integer>
 			<key>min</key>
 			<integer>0</integer>
 			<key>showValue</key>
