@@ -16,7 +16,7 @@ typedef struct LTNProviderBlocks {
     CGFloat (^glassStrength)(void); // 玻璃强度 0~1
 } LTNProviderBlocks;
 
-void LTNSetProviders(LTNProviderBlocks providers, void (^ _Nullable logBlock)(NSString *));
+void LTNSetProviders(LTNProviderBlocks providers, void (^ _Nullable logBlock)(NSString * _Nonnull));
 void LTNInstallHooks(void);
 
 // 对指定原生时间视图应用/恢复拉长字体与原生 label frame
