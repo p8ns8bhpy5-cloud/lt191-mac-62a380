@@ -205,7 +205,7 @@ static BOOL LTNInTimeView(id obj, UIView **outTV) {
     if (!sTVClass) sTVClass = NSClassFromString(@"CSProminentTimeView");
     Class tvCls = sTVClass;
     for (int i = 0; v && i < 10; i++) {
-        if (tvCls && ([v class] == tvCls || [v isKindOfClass:tvCls]) ||
+        if ((tvCls && ([v class] == tvCls || [v isKindOfClass:tvCls])) ||
             ([NSStringFromClass([v class]) isEqualToString:@"CSProminentTimeView"])) {
             if (outTV) *outTV = v;
             return YES;
@@ -474,7 +474,8 @@ void LTNApplyToTimeView(UIView *tv) {
     @try {
         tv.clipsToBounds = NO;
         // 原生容器链上打开裁剪，避免长字形超出原生行盒时被系统容器裁切
-        for (UIView *v = tv.superview, int i = 0; v && i < 4; v = v.superview, i++) {
+        int clipDepth = 0;
+        for (UIView *v = tv.superview; v && clipDepth < 4; v = v.superview, clipDepth++) {
             NSString *cn = NSStringFromClass([v class]) ?: @"";
             if ([cn containsString:@"Prominent"] || [cn containsString:@"CoverSheet"] || [cn containsString:@"LockScreenDate"]) {
                 v.clipsToBounds = NO;
@@ -672,7 +673,7 @@ static void LTH_UILabelSetFrame(id self, SEL _cmd, CGRect rect) {
     }
     objc_setAssociatedObject(lbl, kLTNOrigFrameKey, [NSValue valueWithCGRect:rect], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIFont *origF = LTNOrigFontForLabel(lbl);
-    UIFont *newF = l.font ?: LTNMakeFont(origF.pointSize, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
+    UIFont *newF = LTNMakeFont(origF.pointSize, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
     CGFloat off0 = LTNInkTopOffsetInLabel(rect.size, lbl, origF);
     CGFloat off1 = LTNInkTopOffsetInLabel(rect.size, lbl, newF);
     CGRect nf = rect;

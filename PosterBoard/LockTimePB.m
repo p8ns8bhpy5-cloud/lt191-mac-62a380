@@ -1475,7 +1475,7 @@ static void PBColorPickerLayout(UIViewController *vc) {
                 }
             }
         }];
-        if (gPBSelectedFontIdx == 0) LTNGlassSyncOnTimeView(gPBLabelHost ?: PBFindProminentTimeViewInHost(gPBRootVC.view));
+        if (gPBSelectedFontIdx == 0) { UIView *tvG = gPBLabelHost ? PBFindProminentTimeViewInHost(gPBLabelHost) : nil; if (!tvG && gPBRootVC) tvG = PBFindProminentTimeViewInHost(gPBRootVC.view); if (tvG) LTNGlassSyncOnTimeView(tvG); }
 
         static NSTimeInterval sLastPanelLog = 0.0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
