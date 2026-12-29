@@ -164,7 +164,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>卡片出现自动回缩，大封面时缩为紧凑横排。</string>
+			<string>开启原生编辑联动后：进入系统锁屏自定/字体编辑，直接上下拖动时间改拉长；在原生面板里调字重、选颜色会实时同步到时间 贰，退出原生编辑自动保存。卡片出现自动回缩。</string>
 			<key>label</key>
 			<string>时间 贰 · 大时间拉长</string>
 		</dict>
@@ -263,6 +263,16 @@
 			<string>颜色,透明度</string>
 			<key>placeholder</key>
 			<string>FFFFFF,100</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>NativeEditStretch</string>
+			<key>label</key>
+			<string>原生编辑联动（拉长/粗细/颜色）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
