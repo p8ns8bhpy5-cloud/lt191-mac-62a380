@@ -1,6 +1,5 @@
 #import <UIKit/UIKit.h>
 
-NS_ASSUME_NONNULL_BEGIN
 
 // 192 原生拉伸共享模块（SpringBoard 与 PosterBoard 编译同一份实现）。
 // 原则：不创建自绘时钟 label，不隐藏原生时间视图；直接给原生 CSProminentTimeView 内的原生 UILabel
@@ -16,7 +15,7 @@ typedef struct LTNProviderBlocks {
     CGFloat (^glassStrength)(void); // 玻璃强度 0~1
 } LTNProviderBlocks;
 
-void LTNSetProviders(LTNProviderBlocks providers, void (^ _Nullable logBlock)(NSString * _Nonnull));
+void LTNSetProviders(LTNProviderBlocks providers, void (^logBlock)(NSString *));
 void LTNInstallHooks(void);
 
 // 对指定原生时间视图应用/恢复拉长字体与原生 label frame
@@ -33,4 +32,3 @@ void LTNGlassSyncOnTimeView(UIView *tv);
 // 纯 runtime hook 辅助（本类直接实现替换，继承实现 class_addMethod 到本类，绝不污染父类）
 BOOL LTNRuntimeHook(Class cls, SEL sel, IMP newImp, IMP *outOrig);
 
-NS_ASSUME_NONNULL_END

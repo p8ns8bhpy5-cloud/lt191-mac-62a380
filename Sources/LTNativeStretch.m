@@ -705,7 +705,7 @@ static void LTH_TVUpdateTimeString(id self, SEL _cmd) {
     if (LTNEnabledNow()) LTNApplyToTimeView((UIView *)self);
 }
 
-void LTNSetProviders(LTNProviderBlocks providers, void (^ _Nullable logBlock)(NSString *)) {
+void LTNSetProviders(LTNProviderBlocks providers, void (^logBlock)(NSString *)) {
     sP = providers;
     sLogBlock = [logBlock copy];
 }
