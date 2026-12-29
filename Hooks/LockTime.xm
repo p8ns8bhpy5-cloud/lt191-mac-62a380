@@ -6233,7 +6233,7 @@ static BOOL LTScanVisibleNativeEditor(BOOL allowCache) {
     BOOL found = NO;
     NSString *clsName = nil;
     @try {
-        UIView *win = gHourLabel.window ?: gContainer.window ?: bestDisplayWindow();
+        UIWindow *win = (UIWindow *)(gHourLabel.window ?: gContainer.window ?: bestDisplayWindow());
         UIViewController *root = win.rootViewController;
         if (root) {
             NSMutableSet *visited = [NSMutableSet set];
@@ -6247,7 +6247,7 @@ static BOOL LTScanVisibleNativeEditor(BOOL allowCache) {
                 UIView *vv = [vstack lastObject];
                 [vstack removeLastObject];
                 if (!vv || vv.hidden || vv.alpha < 0.05) continue;
-                if (LTClassObjMatches([vv class], NO, YES) || LTClassObjMatches([vv class], YES, NO) && strstr(class_getName([vv class]), "Font")) {
+                if (LTClassObjMatches([vv class], NO, YES) || (LTClassObjMatches([vv class], YES, NO) && strstr(class_getName([vv class]), "Font"))) {
                     found = YES;
                     clsName = NSStringFromClass([vv class]);
                     break;
@@ -6608,7 +6608,7 @@ static void *kLTNativePanAssocKey = &kLTNativePanAssocKey;
     return inst;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
-    if (gr isKindOfClass:[UIPanGestureRecognizer class] == NO) return YES;
+    if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
     if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) return NO;
     if (!LTIsNativeEditSessionActive()) return NO;
     UIWindow *win = [(UIView *)gr.view isKindOfClass:[UIWindow class]] ? (UIWindow *)gr.view : gr.view.window;
@@ -6713,7 +6713,7 @@ static void LTNativeEditTick(void) {
         // 0.5s 轮询原生 titleStyleConfiguration 兜底字重与颜色同步
         if (gTimeActive == 2) {
             id cfg = LTCurrentTitleStyleConfig();
-            if (cfg) LTApplyNativeWeightAndColor(cfg, nil, "poll-cfg");
+            if (cfg) LTApplyNativeWeightAndColor(cfg, nil, @"poll-cfg");
         }
     } else if (gLTNativeEditActive) {
         // 原生面板层级过渡可能短暂消失：连续 1.2s 无可见编辑器且无样式信号才真正退出
@@ -6781,7 +6781,7 @@ static void LTHookStylingFromConfig(id self, SEL _cmd, id cfg, id bundleURL, id 
             gLTLastStyleSignalAt = [[NSDate date] timeIntervalSince1970];
             if (!gLTNativeEditActive) LTEnterNativeEditSession(@"styling-callback");
             LTAttachNativePanToWindows();
-            LTApplyNativeWeightAndColor(cfg, nil, "styling-hook");
+            LTApplyNativeWeightAndColor(cfg, nil, @"styling-hook");
         });
     } @catch (__unused NSException *e) {}
 }
@@ -6793,7 +6793,7 @@ static void LTHookProminentSetTextColor(id self, SEL _cmd, UIColor *color) {
         if (!LTIsNativeEditSessionActive()) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!LTIsNativeEditSessionActive() || !prefEnabled() || gTimeActive != 2) return;
-            LTApplyNativeWeightAndColor(nil, color, "setTextColor");
+            LTApplyNativeWeightAndColor(nil, color, @"setTextColor");
         });
     } @catch (__unused NSException *e) {}
 }
@@ -6862,7 +6862,13 @@ static void LTAttachNativeEditIntegration(void) {
                 LTSwizzleMethodWithIMP(dcCls, stcSel, (IMP)LTHookProminentSetTextColor, &sOrigProminentSetTextColor);
             }
             // 缓存 DC 实例引用：从 window VC 树找一次
-            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            NSMutableArray *allWins = [NSMutableArray array];
+            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]]) {
+                    [allWins addObjectsFromArray:((UIWindowScene *)sc).windows];
+                }
+            }
+            for (UIWindow *w in allWins) {
                 if (!w.rootViewController) continue;
                 NSMutableArray *stack = [NSMutableArray arrayWithObject:w.rootViewController];
                 while (stack.count) {
