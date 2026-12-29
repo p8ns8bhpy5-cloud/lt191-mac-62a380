@@ -1095,6 +1095,15 @@ static void PBScanFontCards(void) {
 }
 
 // ===================== 玻璃强度滑杆（原位替换原生色滑杆）+ 彩虹渐变圆点 =====================
+@interface PBRainbowTarget : NSObject
++ (instancetype)shared;
+- (void)glassChanged:(UISlider *)s;
+- (void)glassTouchUp:(UISlider *)s;
+- (void)rainbowTap:(UIButton *)btn;
+@end
+static PBRainbowTarget *gPBRainbowTarget = nil;
+static NSTimeInterval gPBLastGlassPostAt = 0.0;
+
 @implementation PBRainbowTarget
 + (instancetype)shared {
     if (!gPBRainbowTarget) gPBRainbowTarget = [[PBRainbowTarget alloc] init];
