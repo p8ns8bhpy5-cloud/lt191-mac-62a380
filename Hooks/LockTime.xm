@@ -676,7 +676,7 @@ static NSArray<UIColor *> *LTGradientColorsForPreset(NSInteger preset) {
             if (!(CTRunGetStatus(run) & kCTRunStatusRightToLeft)) CTRunGetPositions(run, rrange, pos);
             CTRunGetGlyphs(run, rrange, gls);
             CFDictionaryRef rAttrs = CTRunGetAttributes(run);
-            CTFontRef rFont = CFDictionaryGetValue(rAttrs, kCTFontAttributeName);
+            CTFontRef rFont = (CTFontRef)CFDictionaryGetValue(rAttrs, kCTFontAttributeName);
             if (!rFont) rFont = (__bridge CTFontRef)self.btFont;
             for (CFIndex i = 0; i < cnt; i++) {
                 CGPathRef gp = CTFontCreatePathForGlyph(rFont, gls[i], NULL);

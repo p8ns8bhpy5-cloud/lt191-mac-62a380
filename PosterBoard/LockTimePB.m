@@ -490,7 +490,7 @@ static NSArray<UIColor *> *PBGradientColors(NSInteger preset) {
             if (!(st & kCTRunStatusRightToLeft)) CTRunGetPositions(run, range, positions);
             CTRunGetGlyphs(run, range, glyphs);
             CFDictionaryRef runAttrs = CTRunGetAttributes(run);
-            CTFontRef runFont = CFDictionaryGetValue(runAttrs, kCTFontAttributeName);
+            CTFontRef runFont = (CTFontRef)CFDictionaryGetValue(runAttrs, kCTFontAttributeName);
             if (!runFont) runFont = (__bridge CTFontRef)self.btFont;
             for (CFIndex i = 0; i < cnt; i++) {
                 CGPathRef gp = CTFontCreatePathForGlyph(runFont, glyphs[i], NULL);
