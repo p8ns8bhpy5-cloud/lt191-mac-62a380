@@ -982,6 +982,16 @@ static LTGlassMetalEngine *LTGlassEngine(void) {
     }
 }
 
+static NSMutableSet<UIWindow *> *LTGlassAllWindows(void) {
+    NSMutableSet<UIWindow *> *wins = [NSMutableSet set];
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc respondsToSelector:@selector(windows)]) {
+            for (UIWindow *w in [(id)sc windows]) [wins addObject:w];
+        }
+    }
+    return wins;
+}
+
 // 将全屏壁纸按比例裁剪铺满目标像素画布，生成模糊壁纸纹理供折射采样。
 static id<MTLTexture> LTGlassBuildWallpaperTexture(LTGlassMetalEngine *eng, CGFloat blurPoints) {
     @try {
@@ -996,7 +1006,8 @@ static id<MTLTexture> LTGlassBuildWallpaperTexture(LTGlassMetalEngine *eng, CGFl
 
         UIView *wpView = nil;
         NSInteger bestLevel = INT32_MAX;
-        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        for (UIWindow *w in LTGlassAllWindows()) {
+            if (w.hidden) continue;
             NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
             while (stack.count) {
                 UIView *cur = stack.lastObject;
@@ -1027,7 +1038,7 @@ static id<MTLTexture> LTGlassBuildWallpaperTexture(LTGlassMetalEngine *eng, CGFl
 
         // 兜底：壁纸远程图层截图失败时，隐藏自定义时间容器后对锁屏 window 截全屏
         if (!wpShot || CGImageGetWidth(wpShot.CGImage) == 0) {
-            UIWindow *win = gContainer.window ?: UIApplication.sharedApplication.windows.firstObject;
+            UIWindow *win = gContainer.window ?: [[LTGlassAllWindows() allObjects] firstObject];
             if (win) {
                 BOOL wasHidden = gContainer.hidden;
                 gContainer.hidden = YES;
@@ -1044,7 +1055,7 @@ static id<MTLTexture> LTGlassBuildWallpaperTexture(LTGlassMetalEngine *eng, CGFl
 
         // 在像素级 BGRA 上下文中先映射壁纸到全屏位置，再做 CoreImage 高斯模糊
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGBitmapContextRef ctx = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
+        CGContextRef ctx = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
         if (!ctx) return nil;
@@ -1134,7 +1145,7 @@ static id<MTLTexture> LTGlassBuildMaskTexture(LTGlassMetalEngine *eng, UILabel *
         NSString *str = tl.btText;
         UIFont *font = tl.btFont;
         if (font) {
-            NSDictionary *attrs = @{(id)kCTFontAttributeName: (__bridge id)font,
+            NSDictionary *attrs = @{(id)kCTFontAttributeName: font,
                                     (id)kCTForegroundColorAttributeName: (__bridge id)[UIColor whiteColor].CGColor};
             CFAttributedStringRef attr = CFAttributedStringCreate(kCFAllocatorDefault,
                 (__bridge CFStringRef)str, (__bridge CFDictionaryRef)attrs);
@@ -1183,7 +1194,7 @@ static id<MTLTexture> LTGlassBuildMaskTexture(LTGlassMetalEngine *eng, UILabel *
         }
     }
 
-    CGBitmapContextRef bitmapCtx = (CGBitmapContextRef)ctx;
+    CGContextRef bitmapCtx = ctx;
     uint8_t *base = (uint8_t *)CGBitmapContextGetData(bitmapCtx);
     size_t bytesPerRow = CGBitmapContextGetBytesPerRow(bitmapCtx);
     size_t W = (size_t)floor(canvasPt.width * scale);
