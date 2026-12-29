@@ -9,10 +9,10 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>总开关</string>
 			<key>footerText</key>
 			<string>锁屏时间自定义</string>
+			<key>label</key>
+			<string>总开关</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -24,14 +24,13 @@
 			<key>label</key>
 			<string>启用插件</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>时间 壹</string>
 			<key>footerText</key>
 			<string>与时间 贰 互斥；拆分后时钟、分钟可分别设置。</string>
+			<key>label</key>
+			<string>时间 壹</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -80,10 +79,10 @@
 			<string>18,4</string>
 			<key>key</key>
 			<string>TimeSizeWeight</string>
-			<key>pairSegment</key>
-			<integer>0</integer>
 			<key>label</key>
 			<string>字号,粗细（时钟）</string>
+			<key>pairSegment</key>
+			<integer>0</integer>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -92,40 +91,40 @@
 			<string>18,4</string>
 			<key>key</key>
 			<string>TimeSizeWeight</string>
-			<key>pairSegment</key>
-			<integer>1</integer>
 			<key>label</key>
 			<string>字号,粗细（分钟）</string>
+			<key>pairSegment</key>
+			<integer>1</integer>
 			<key>showWhenKey</key>
 			<string>TimeSplit</string>
 			<key>showWhenValue</key>
 			<integer>1</integer>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>colorSegment</key>
+			<integer>0</integer>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>TimeColorHex</string>
-			<key>colorSegment</key>
-			<integer>0</integer>
 			<key>label</key>
 			<string>颜色,透明度（时钟）</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>colorSegment</key>
+			<integer>1</integer>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>TimeColorHex</string>
-			<key>colorSegment</key>
-			<integer>1</integer>
 			<key>label</key>
 			<string>颜色,透明度（分钟）</string>
 			<key>showWhenKey</key>
@@ -134,10 +133,10 @@
 			<integer>1</integer>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>fontKey</key>
 			<string>TimeFont</string>
 			<key>fontSegment</key>
@@ -146,10 +145,10 @@
 			<string>选择字体（时钟）</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>fontKey</key>
 			<string>TimeFont</string>
 			<key>fontSegment</key>
@@ -161,14 +160,13 @@
 			<key>showWhenValue</key>
 			<integer>1</integer>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>时间 贰 · 大时间拉长</string>
 			<key>footerText</key>
 			<string>卡片出现自动回缩，大封面时缩为紧凑横排。</string>
+			<key>label</key>
+			<string>时间 贰 · 大时间拉长</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -183,97 +181,98 @@
 		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>450</string>
 			<key>key</key>
 			<string>BTHeight</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
 			<key>label</key>
 			<string>高度 HGHT（100-500）</string>
-			<key>default</key>
-			<string>450</string>
 			<key>placeholder</key>
 			<string>450</string>
-			<key>keyboardType</key>
-			<string>numbersAndPunctuation</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>100</string>
 			<key>key</key>
 			<string>BTWidth</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
 			<key>label</key>
 			<string>宽度 wdth（60-100）</string>
-			<key>default</key>
-			<string>100</string>
 			<key>placeholder</key>
 			<string>100</string>
-			<key>keyboardType</key>
-			<string>numbersAndPunctuation</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>400</string>
 			<key>key</key>
 			<string>BTWeight</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
 			<key>label</key>
 			<string>粗细 wght（1-1000）</string>
-			<key>default</key>
-			<string>400</string>
 			<key>placeholder</key>
 			<string>400</string>
-			<key>keyboardType</key>
-			<string>numbersAndPunctuation</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>100</string>
 			<key>key</key>
 			<string>BTFontSize</string>
-			<key>label</key>
-			<string>字号（pt）</string>
-			<key>default</key>
-			<string>100</string>
-			<key>placeholder</key>
-			<string>100</string>
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
+			<key>label</key>
+			<string>字号（pt）</string>
+			<key>placeholder</key>
+			<string>100</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>118</string>
 			<key>key</key>
 			<string>BTTopY</string>
-			<key>label</key>
-			<string>顶部 Y（pt）</string>
-			<key>default</key>
-			<string>118</string>
-			<key>placeholder</key>
-			<string>118</string>
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
+			<key>label</key>
+			<string>顶部 Y（pt）</string>
+			<key>placeholder</key>
+			<string>118</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
-			<key>key</key>
-			<string>BTColorHex</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>colorSegment</key>
 			<integer>-1</integer>
-			<key>label</key>
-			<string>颜色,透明度</string>
 			<key>default</key>
 			<string>FFFFFF,100</string>
+			<key>key</key>
+			<string>BTColorHex</string>
+			<key>label</key>
+			<string>颜色,透明度</string>
 			<key>placeholder</key>
 			<string>FFFFFF,100</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>液态玻璃</string>
+			<key>footer</key>
+			<string>真折射液态玻璃：采样锁屏壁纸，对字形边缘做曲面折射、RGB 色散与菲涅尔高光。默认对齐参考 Ai液态玻璃时钟预设，参数拖动实时生效。</string>
 			<key>footerText</key>
 			<string>仅作用于时间数字字形；强度越高，模糊、高光与染色越明显。关闭后恢复原时间样式。</string>
+			<key>label</key>
+			<string>液态玻璃</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -289,30 +288,149 @@
 			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>default</key>
-			<real>65</real>
-			<key>key</key>
-			<string>GlassStrength</string>
-			<key>label</key>
-			<string>玻璃强度</string>
-			<key>showValue</key>
-			<true/>
-			<key>min</key>
-			<real>0</real>
-			<key>max</key>
-			<real>100</real>
-			<key>step</key>
-			<real>1</real>
+			<integer>100</integer>
 			<key>isContinuous</key>
 			<true/>
+			<key>key</key>
+			<string>GlassRefraction</string>
+			<key>label</key>
+			<string>折射强度</string>
+			<key>max</key>
+			<integer>100</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
 		</dict>
-
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>50</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassThickness</string>
+			<key>label</key>
+			<string>玻璃厚度</string>
+			<key>max</key>
+			<integer>100</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>14</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassBezel</string>
+			<key>label</key>
+			<string>边缘曲率宽度</string>
+			<key>max</key>
+			<integer>40</integer>
+			<key>min</key>
+			<integer>1</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>8</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassDispersion</string>
+			<key>label</key>
+			<string>色散强度</string>
+			<key>max</key>
+			<integer>50</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>3</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassBlur</string>
+			<key>label</key>
+			<string>背景模糊</string>
+			<key>max</key>
+			<integer>50</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>100</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassSpecular</string>
+			<key>label</key>
+			<string>边缘高光</string>
+			<key>max</key>
+			<integer>100</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>15</integer>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>GlassTintAlpha</string>
+			<key>label</key>
+			<string>玻璃白雾浓度</string>
+			<key>max</key>
+			<integer>60</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>showValue</key>
+			<true/>
+			<key>step</key>
+			<real>1.0</real>
+		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>日期与星期</string>
 			<key>footerText</key>
 			<string>共用字体，样式可分别设置；紧凑横排时自动靠拢。</string>
+			<key>label</key>
+			<string>日期与星期</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -375,24 +493,24 @@
 			<string>字号,粗细（日期/星期）</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>colorSegment</key>
+			<integer>-2</integer>
 			<key>default</key>
 			<string>FFFFFF,100/FFFFFF,100</string>
 			<key>key</key>
 			<string>DateColorHex</string>
-			<key>colorSegment</key>
-			<integer>-2</integer>
 			<key>label</key>
 			<string>颜色,透明度（日期/星期）</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>fontKey</key>
 			<string>DateFont</string>
 			<key>fontSegment</key>
@@ -400,14 +518,13 @@
 			<key>label</key>
 			<string>选择字体（日期/星期）</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>农历</string>
 			<key>footerText</key>
 			<string>样式独立设置，字体见底部字体库。</string>
+			<key>label</key>
+			<string>农历</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -440,24 +557,24 @@
 			<string>字号,粗细</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>colorSegment</key>
+			<integer>-1</integer>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>LunarColorHex</string>
-			<key>colorSegment</key>
-			<integer>-1</integer>
 			<key>label</key>
 			<string>颜色,透明度</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>fontKey</key>
 			<string>LunarFont</string>
 			<key>fontSegment</key>
@@ -465,14 +582,13 @@
 			<key>label</key>
 			<string>选择字体</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>自定义文本</string>
 			<key>footerText</key>
 			<string>留空不显示，字体见底部字体库。</string>
+			<key>label</key>
+			<string>自定义文本</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -505,24 +621,24 @@
 			<string>字号,粗细</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickColor:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>colorSegment</key>
+			<integer>-1</integer>
 			<key>default</key>
 			<string>FFFFFF,100</string>
 			<key>key</key>
 			<string>CustomColorHex</string>
-			<key>colorSegment</key>
-			<integer>-1</integer>
 			<key>label</key>
 			<string>颜色,透明度</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_pickFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>fontKey</key>
 			<string>CustomFont</string>
 			<key>fontSegment</key>
@@ -530,14 +646,13 @@
 			<key>label</key>
 			<string>选择字体</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>功能设置</string>
 			<key>footerText</key>
 			<string>锁头偏移为相对原位的 X,Y（pt，0,0 默认）；缩放 1.0 为原大小。</string>
+			<key>label</key>
+			<string>功能设置</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -569,7 +684,6 @@
 			<key>label</key>
 			<string>锁头缩放（倍）</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -579,18 +693,18 @@
 			<string>字体库</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_importFont:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>导入字体（文件 App）</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>action</key>
 			<string>lt_refreshFonts:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>刷新字体列表</string>
 		</dict>

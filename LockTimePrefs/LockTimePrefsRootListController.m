@@ -327,6 +327,14 @@ static UIImage *LTColorDotImage(UIColor *color) {
     dispatch_once(&onceToken, ^{
         map = @{
             // 总开关 / 时间1
+            @"GlassEnabled": @"drop.fill",
+            @"GlassRefraction": @"arrow.up.left.and.down.right.magnifyingglass",
+            @"GlassThickness": @"square.3.layers.3d.down.right",
+            @"GlassBezel": @"circle.dashed.inset.filled",
+            @"GlassDispersion": @"circle.hexagongrid.fill",
+            @"GlassBlur": @"aqi.medium",
+            @"GlassSpecular": @"sparkles",
+            @"GlassTintAlpha": @"paintpalette.fill",
             @"Enable": @"power.circle.fill",
             @"Time1Enabled": @"clock.fill",
             @"TimeSplit": @"square.split.2x1.fill",
@@ -375,16 +383,23 @@ static UIImage *LTColorDotImage(UIColor *color) {
 
 #pragma mark - 偏好读写
 
+- (void)reloadSpecifiers {
+    _specifiers = nil;
+    [super reloadSpecifiers];
+}
+
 - (NSMutableArray *)specifiers {
-    _specifiers = [self loadSpecifiersFromPlistName:@"LockTimeRoot" target:self];
+    if (!_specifiers) {
+        _specifiers = [self loadSpecifiersFromPlistName:@"LockTimeRoot" target:self];
+        [self lt_applyConditionalSpecifiers];
+    }
     // 确保自定义字体目录存在，用户可直接用 Filza 放入 ttf/otf/ttc
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kFontsDir]) {
         [fm createDirectoryAtPath:kFontsDir withIntermediateDirectories:YES
                       attributes:@{NSFilePosixPermissions: @0777} error:nil];
     }
-    // 173：按当前开关过滤条件显示项（如“选择字体（分钟）”仅在 TimeSplit 开启时出现）
-    [self lt_applyConditionalSpecifiers];
+    // 173：条件显示项已在初次加载（或 reloadSpecifiers 清空缓存）时过滤
     // 合并字体（日期/星期）旧配置一次性归一化为双段相同值
     [self lt_normalizeMergedFonts];
     // 显式绑定按钮 target/action（兜底：不依赖 plist 解析差异，保证“选择/导入/刷新”可点）
@@ -468,13 +483,6 @@ static UIImage *LTColorDotImage(UIColor *color) {
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
 
-    if ([key isEqualToString:@"GlassStrength"]) {
-        CGFloat strength = [value respondsToSelector:@selector(doubleValue)]
-            ? [value doubleValue] : 65.0;
-        strength = MAX(0.0, MIN(100.0, round(strength)));
-        value = @(strength);
-    }
-
     NSMutableDictionary *prefs =
         [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
 
@@ -534,7 +542,14 @@ static UIImage *LTColorDotImage(UIColor *color) {
 
     [prefs writeToFile:kPrefsPath atomically:YES];
     [self lt_postChanged];
-    [self reloadSpecifiers];
+    // 滑杆/颜色/文本等普通写入绝不能 reloadSpecifiers（重建 cell 会打断手指跟踪导致滑不动）。
+    // 仅在条件显隐（TimeSplit 等）或互锁开关（Time1Enabled/Time2Enabled）变化时才刷新列表。
+    NSString *showKeyProp = [specifier propertyForKey:@"showWhenKey"];
+    BOOL needReload = [key isEqualToString:@"TimeSplit"] ||
+                      [key isEqualToString:@"Time1Enabled"] ||
+                      [key isEqualToString:@"Time2Enabled"] ||
+                      (showKeyProp && [showKeyProp length] > 0);
+    if (needReload) [self reloadSpecifiers];
 }
 
 - (void)linkSplitPairXY:(NSMutableDictionary *)prefs {
