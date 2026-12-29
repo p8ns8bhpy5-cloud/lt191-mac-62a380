@@ -24,8 +24,8 @@ LockTime_LDFLAGS = -undefined dynamic_lookup
 # 191：PosterBoard 专用 dylib（原生锁屏编辑器与底部“字体与颜色”面板在 com.apple.PosterBoard 进程）。
 # 源码单独放 PosterBoard/ 目录，绝不被 LockTime_FILES 的 wildcard 编进 SpringBoard dylib。
 # 纯 Objective-C + class_addMethod / method_setImplementation，零 Substrate / libellekit 依赖。
-LockTimePB_FILES = PosterBoard/LockTimePB.m
-LockTimePB_CFLAGS = -fobjc-arc \
+LockTimePB_FILES = PosterBoard/LockTimePB.m Sources/LTNativeStretch.m
+LockTimePB_CFLAGS = -fobjc-arc -I./Sources \
                     -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
                     -Wno-unused-parameter -Wno-unused-value
 LockTimePB_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore

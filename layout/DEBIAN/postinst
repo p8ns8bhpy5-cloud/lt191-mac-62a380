@@ -125,4 +125,16 @@ done
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
+# 5) 192 关键修复：普通 respring（注销）只重启 SpringBoard，不会重启 PosterBoard 进程。
+#    若 PosterBoard 在装包前就已启动，旧进程不会重新 dlopen 新装的 LockTimePB.dylib（191 实测零 [PB] 日志根因）。
+#    这里后台延时 2 秒杀掉 PosterBoard（绝不碰 SpringBoard），下次锁屏/进入编辑时 launchd 拉起全新 PosterBoard 并注入 LockTimePB。
+#    子 shell 与内部全部 fd 重定向到 /dev/null，避免 dpkg/Sileo 因后台子进程持有 stdout/stderr 管道而卡住收尾。
+rm -f /var/mobile/Library/LockTime.editstate.plist 2>/dev/null || true
+echo "POSTINST v192: scheduled PosterBoard kill in 2s (pid=$(pgrep -x PosterBoard 2>/dev/null || true))" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
+(
+    sleep 2
+    killall PosterBoard >/dev/null 2>&1 || /usr/bin/killall PosterBoard >/dev/null 2>&1 || true
+) >/dev/null 2>&1 </dev/null &
+
 exit 0

@@ -29,6 +29,7 @@
 // 不生成 MSHookMessageEx、不链接 CydiaSubstrate.framework。
 #import <objc/message.h>
 #import "clockformat.h"
+#import "LTNativeStretch.h"
 #import "lunar.h"
 
 // ===================== 常量 =====================
@@ -108,6 +109,8 @@ static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
 
 // 原生时间恢复与日期/星期布局（refreshTexts 在定义之前调用，前置声明）
 static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
+static BOOL LTUseNativeStretchMode(void);    // 192：时间2 第1字体使用原生 UILabel 承载 axs66 可变字体拉长
+static void LTApplyNativeStretchNow(void);
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
 static void layoutDateWeekViews(CGFloat containerW);
 // 153：compact 态下 refreshTexts 重置日期布局后，按当前进度重放日期/星期滑动位置（定义在 BTAlt 区）
@@ -1983,7 +1986,7 @@ static void dumpAndHideNative(void) {
             CGPoint originInWindow = labWin ? [lab convertPoint:CGPointZero toView:labWin] : lab.frame.origin;
             BOOL inStatusBar = (originInWindow.y < 50);
             // 时间仅在时间1 开关开启时隐藏（关闭则保留原生时间，v78 修复）；日期 / 星期仅在日期星期总开关开启时隐藏
-            BOOL hitTime = !inStatusBar && gTimeActive != 0 && !gLTNativeFont2PlusMode && matchesTimeText(text);
+            BOOL hitTime = !inStatusBar && gTimeActive == 1 && matchesTimeText(text);
             BOOL hitDateWeek = !inStatusBar && gDateWeekEnabled &&
                                (matchesDateText(text) || matchesWeekText(text));
             BOOL hit = hitTime || hitDateWeek;
@@ -2851,6 +2854,10 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
 
     // HGHT/wdth/wght/字号变化会改变字形 mask；transform 动画由玻璃子视图自动跟随。
     LTGlassSyncLabel(gHourLabel);
+    if (LTUseNativeStretchMode()) {
+        if (gHourLabel && !gHourLabel.hidden) gHourLabel.hidden = YES;
+        LTApplyNativeStretchNow();
+    }
 }
 
 // ===================== 通知 / 音乐播放器出现时：时间高度回缩状态机 =====================
@@ -7308,49 +7315,63 @@ static void LTWriteSinglePref(NSString *key, id value) {
     } @catch (__unused NSException *e) {}
 }
 
+static BOOL LTUseNativeStretchMode(void) {
+    return prefEnabled() && gTimeActive == 2 && !gLTNativeFont2PlusMode;
+}
+
+static void LTApplyNativeStretchNow(void) {
+    if (!LTUseNativeStretchMode()) return;
+    id tvObj = LTFindNativeTimeView();
+    if (![tvObj isKindOfClass:[UIView class]]) return;
+    UIView *tv = (UIView *)tvObj;
+    if (tv.isHidden) tv.hidden = NO;
+    for (UIView *v = tv; v; v = v.superview) {
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if (v.alpha < 0.05) v.alpha = 1.0;
+        if (v.layer.opacity < 0.05) v.layer.opacity = 1.0f;
+        if ([cn containsString:@"CSProminentDisplayView"] || [cn containsString:@"SBFLockScreenDateView"] || [v isKindOfClass:[UIWindow class]]) break;
+    }
+    LTNApplyToTimeView(tv);
+    LTNGlassSyncOnTimeView(tv);
+}
+
 static void LTEnforceNativeFontTimeMode(void) {
     if (!prefEnabled()) return;
-    if (gLTNativeFont2PlusMode) {
+    id tvObj = LTFindNativeTimeView();
+    UIView *tv = [tvObj isKindOfClass:[UIView class]] ? (UIView *)tvObj : nil;
+    if (LTUseNativeStretchMode()) {
+        // 192 Font1：原生时间视图直接显示并承载 axs66 拉长字体，自绘 gHourLabel 永不作为时钟显示
+        static NSTimeInterval sLastRestoreCall = 0.0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - sLastRestoreCall > 1.5) { sLastRestoreCall = now; restoreNativeTime(); }
+        LTApplyNativeStretchNow();
+        if (gHourLabel) { if (!gHourLabel.hidden) gHourLabel.hidden = YES; }
+        if (gMinuteLabel && !gMinuteLabel.hidden) gMinuteLabel.hidden = YES;
+        if (gColonLabel && !gColonLabel.hidden) gColonLabel.hidden = YES;
+    } else if (gLTNativeFont2PlusMode || gTimeActive == 2) {
+        // 第2+字体：显示原生选中字体，清掉我们施加的原生 label 字体/几何覆盖
         if (gHourLabel) {
             if (!gHourLabel.hidden) gHourLabel.hidden = YES;
             LTGlassRemoveLabel(gHourLabel);
         }
-        if (gTimeActive == 2) {
-            if (gMinuteLabel) gMinuteLabel.hidden = YES;
-            if (gColonLabel) gColonLabel.hidden = YES;
-        }
+        if (gMinuteLabel) gMinuteLabel.hidden = YES;
+        if (gColonLabel) gColonLabel.hidden = YES;
         if (gShrinkEnabled && gTimeActive == 2) { BTShrinkStopLink(); }
-        // 恢复原生时间 label 与 CSProminentTimeView 视图链显示（本插件时间1/2曾隐藏过它们）
         restoreNativeTime();
-        id tvObj = LTFindNativeTimeView();
-        if ([tvObj isKindOfClass:[UIView class]]) {
-            UIView *tv = (UIView *)tvObj;
-            BOOL chainChanged = NO;
+        if (tv) {
+            LTNRestoreTimeView(tv);
             for (UIView *v = tv; v; v = v.superview) {
-                NSString *cn = NSStringFromClass([v class]);
-                if (v.isHidden) { v.hidden = NO; chainChanged = YES; }
-                if (v.alpha < 0.05) { v.alpha = 1.0; chainChanged = YES; }
+                NSString *cn = NSStringFromClass([v class]) ?: @"";
+                if (v.isHidden) v.hidden = NO;
+                if (v.alpha < 0.05) v.alpha = 1.0;
+                if (v.layer.opacity < 0.05) v.layer.opacity = 1.0f;
                 if ([cn containsString:@"CSProminentDisplayView"] || [cn containsString:@"SBFLockScreenDateView"] || [v isKindOfClass:[UIWindow class]]) break;
-            }
-            if (chainChanged) {
-                static NSTimeInterval sChainLogAt = 0;
-                NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-                if (now - sChainLogAt > 2.0) {
-                    sChainLogAt = now;
-                    writeLog([NSString stringWithFormat:@"[NATIVE-FONT] 第2+字体原生时间显示已恢复 tvFrame=%@", NSStringFromCGRect(tv.frame)]);
-                }
             }
         }
     } else {
-        if (gTimeActive != 0) {
-            id tvObj = LTFindNativeTimeView();
-            if ([tvObj isKindOfClass:[UIView class]] && ![(UIView *)tvObj isHidden]) {
-                [(UIView *)tvObj setHidden:YES];
-            }
-        }
-        if (gTimeActive == 2 && !gLTPanActive) {
-            if (gMinuteLabel && !gTimeSplit && !gMinuteLabel.hidden) gMinuteLabel.hidden = YES;
-        }
+        // 时间1：走原有自绘/普通标签逻辑，隐藏原生时间视图并恢复原 label 覆盖
+        if (tv) LTNRestoreTimeView(tv);
+        if (gTimeActive != 0 && tv && !tv.isHidden) tv.hidden = YES;
     }
 }
 
@@ -7366,7 +7387,8 @@ static void LTSetSelectedFontIndex(NSInteger idx, NSString *why) {
         LTEnforceNativeFontTimeMode();
         if (!nativeFont) {
             LTRestoreNativeTimeBoxes();
-            if (gHourLabel) gHourLabel.hidden = NO;
+            if (gHourLabel) gHourLabel.hidden = YES;
+            LTApplyNativeStretchNow();
             dumpAndHideNative();
             LTReapplyBTVisualNow();
             LTApplyNativeWeightAndColor(nil, nil, @"font1-restore");
@@ -7907,6 +7929,11 @@ static BOOL LTPBSyncFromPosterBoard(NSString *source) {
                 }
                 CGFloat gw = readFloat(prefs, @"BTWeight", gBTWeight);
                 if (gw >= 1.0 && gw <= 1000.0 && fabs(gw - gBTWeight) >= 0.5) { gBTWeight = gw; needLayout = YES; }
+                NSString *colHex = prefs[@"BTColorHex"];
+                if ([colHex isKindOfClass:[NSString class]] && colHex.length == 6) {
+                    UIColor *c = readHexColor(prefs, @"BT");
+                    if (c) gBTColor = c;
+                }
                 NSInteger gp = readInt(prefs, @"GradientPreset", -1);
                 if (gp != gLTGradientPreset) { gLTGradientPreset = gp; needLayout = YES; }
                 BOOL glassOn = (readInt(prefs, @"GlassEnabled", 0) == 1);
@@ -7920,8 +7947,8 @@ static BOOL LTPBSyncFromPosterBoard(NSString *source) {
                     needLayout = YES;
                 }
                 if (needLayout) {
-                    gHourLabel.hidden = NO;
                     BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
+                    LTApplyNativeStretchNow();
                 }
             }
             LTEnforceNativeFontTimeMode();
@@ -7969,10 +7996,11 @@ static void LTExitNativeEditSession(NSString *reason) {
         return;
     }
     if (!gLTNativeEditActive) { gLTPBSessionDriven = NO; gLTPBStretchBottom = NO; return; }
-    BOOL fromPB = gLTPBSessionDriven;
     gLTPBSessionDriven = NO;
     gLTPBStretchBottom = NO;
-    if (!fromPB) LTPersistNativeParams(reason);
+    // 192：参数持久化只由 PosterBoard（或把手实时写 prefs）负责；SB 退出会话绝不回写陈旧 HGHT/颜色，仅按 prefs 重新应用样式
+    (void)reason;
+    applyStyles();
     gLTNativeEditActive = NO;
     gLTNativeEditUntil = 0.0;
     gLTPanUntil = 0.0;
@@ -8027,64 +8055,16 @@ static void LTNativeEditTick(void) {
         @try {
             if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) {
                 if (gLTNativeEditActive) LTExitNativeEditSession(@"feature-or-mode-off");
-                return;
-            }
-            // 191：PosterBoard 会话活跃（心跳新鲜）时由 PB 状态全权驱动，跳过 SB 本地编辑器扫描/3.5s 超时退出/玻璃滑杆扫描。
-            if (LTPBSyncFromPosterBoard(@"tick")) return;
-            if (gLTNativeFont2PlusMode) {
-                // 已持久切到第 2+ 原生字体且不在 PB 编辑会话中：保持原生显示，不进入旧自绘编辑循环
-                if (gLTNativeEditActive) LTExitNativeEditSession(@"native-2plus-idle");
                 LTEnforceNativeFontTimeMode();
                 return;
             }
-            BOOL editorVis = LTScanVisibleNativeEditor(YES);
-            if (gLTNativeEditActive) {
-                if (editorVis) {
-                    gLTLastEditorSeenAt = now;
-                    if (!gLockVisible) {
-                        gLockVisible = YES;
-                        startTimerIfNeeded();
-                    }
-                    if (gContainer && gContainer.hidden) {
-                        gContainer.hidden = NO;
-                        [gContainer.superview bringSubviewToFront:gContainer];
-                        writeLog(@"[NATIVE-EDIT] 原生编辑可见，恢复时间2容器显示");
-                    }
-                }
-                // 每拍强制关闭回缩（防原生面板切换触发 applyStyles/外部重置）
-                if (!gLTPanActive) {
-                    gShrinkEnabled = NO;
-                    if (gShrinkAnimating) { gShrinkAnimating = NO; BTShrinkStopLink(); }
-                }
-                // 0.3s 轮询原生字重/颜色（已验证生效的通道）
-                if (now - gLTLastWeightPollAt >= 0.28) {
-                    gLTLastWeightPollAt = now;
-                    LTApplyNativeWeightAndColor(nil, nil, @"poll-timeview");
-                }
-                // 190：原生框随字形高度拉伸、右下角把手贴合原生框；第2+原生字体模式把手隐藏
-                LTRectOverlaySync(NO);
-                if (now - gLTLastWeightPollAt >= 0.29 || gLTNativeFont2PlusMode) {
-                    LTPollNativeFontCardSelection();
-                }
-                LTSyncGlassSliderAttachScan();
-                LTEnforceNativeFontTimeMode();
-                static NSInteger s190WidSeq = 0;
-                s190WidSeq++;
-                if ((s190WidSeq % 2) == 0) sweepWidgetViews();
-                else reapplyTrackedWidgets();
-
-                // 退出条件：持续 3.5s 无可见编辑器 + 4s 无样式信号 + 不在拖动中
-                BOOL longGone = (now - gLTLastEditorSeenAt > 3.5) &&
-                                (now - gLTLastStyleSignalAt > 4.0) &&
-                                (now > gLTPanUntil) &&
-                                !gLTPanActive;
-                if (longGone) LTExitNativeEditSession(@"editor-gone-confirmed");
-            } else {
-                LTEnforceNativeFontTimeMode();
-                if (editorVis || (gLTLastEditorSeenAt > 0.0 && now - gLTLastEditorSeenAt < 0.8)) {
-                    LTEnterNativeEditSession(editorVis ? @"tick-scan" : @"recent-editor-signal");
-                }
+            // 192：PosterBoard 会话活跃（心跳新鲜）时由 PB 状态驱动实时 HGHT；SB 不再扫描本地窗口进入自绘/误写会话
+            if (LTPBSyncFromPosterBoard(@"tick")) {
+                if (!gLTNativeFont2PlusMode) LTApplyNativeStretchNow();
+                return;
             }
+            if (gLTNativeEditActive) LTExitNativeEditSession(@"pb-session-ended");
+            LTEnforceNativeFontTimeMode();
         } @catch (__unused NSException *e) {}
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{ LTNativeEditTick(); });
@@ -8267,6 +8247,19 @@ static void LTAttachNativeEditIntegration(void) {
     if ([NSThread isMainThread]) {
         @try {
             LTStartNativeTimer();
+            static BOOL sLTNSharedInstalled = NO;
+            if (!sLTNSharedInstalled) {
+                sLTNSharedInstalled = YES;
+                LTNSetProviders((LTNProviderBlocks){
+                    .enabled = ^BOOL(void) { return LTUseNativeStretchMode(); },
+                    .hght = ^CGFloat(void) { return gShrinkAnimating ? gShrinkAxis : gBTBaseAxis; },
+                    .wdth = ^CGFloat(void) { return gBTWidth > 0 ? gBTWidth : 100.0; },
+                    .wght = ^CGFloat(void) { return gBTWeight > 0 ? gBTWeight : 400.0; },
+                    .glassEnabled = ^BOOL(void) { return gLTGlassEnabled; },
+                    .glassStrength = ^CGFloat(void) { return gLTGlassStrength; }
+                }, ^(NSString *msg) { writeLog(msg); });
+                LTNInstallHooks();
+            }
             if (gLTNativeHooksInstalled) return;
             gLTNativeHooksInstalled = YES;
 
@@ -8332,7 +8325,16 @@ static void LTAttachNativeEditIntegration(void) {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v190 原生编辑联动装配完成（原生时间框拉伸+仅右下角把手+字体1/2+切换+颜色下滑杆玻璃强度）");
+            writeLog(@"[NATIVE-EDIT] v192 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
+            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v192（普通 respring 不重启 PosterBoard 时此处会提示）
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                NSString *pbMark = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil] ?: @"";
+                if ([pbMark containsString:@"version=v192"]) {
+                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v192 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
+                } else {
+                    writeLog(@"[PB-CHECK] 警告：PosterBoard 尚未加载新版 LockTimePB（若仅 respring 可能仍未拉起 PosterBoard，请打开一次锁屏或手动 killall PosterBoard）");
+                }
+            });
         } @catch (__unused NSException *e) {
             writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] hook 装配异常：%@", e]);
         }
@@ -8452,7 +8454,7 @@ static void applyStyles(void) {
         gBTMinGlyphH = BTMeasureAxisGlyphH(gShrinkHeight);
         if (gBTMinGlyphH > gBTBaseGlyphH) gBTMinGlyphH = gBTBaseGlyphH;
 
-        gHourLabel.hidden = gLTNativeFont2PlusMode ? YES : NO;
+        gHourLabel.hidden = (gTimeActive == 2) ? YES : NO;
         gMinuteLabel.hidden = YES;
 
         // 配置变化/锁屏出现时的权威刷新：动画未在跑就直接对齐基础轴（顶部恒为 btTopY，不上移）；
@@ -8465,6 +8467,7 @@ static void applyStyles(void) {
         CGFloat renderAxis = gShrinkAnimating ? gShrinkAxis : btHeight;
         BTApplyTimeLayout(renderAxis, btTopY);
         gShrinkLastAppliedAxis = renderAxis;
+        LTEnforceNativeFontTimeMode();
 
         // 大封面避让目标：内置 iOS27 compact 横排（不读时间1样式）；每次应用样式先复位 alt 动画
         // （清掉残留 transform/alpha/日期），再重建内置 overlay（默认隐藏，仅大封面动画时淡入）。
@@ -8491,6 +8494,8 @@ static void applyStyles(void) {
         // 锁屏出现/配置刷新后立即轮询一次（内部有节流，首次 gShrinkLastPoll=0 会执行）
         BTShrinkPoll();
     } else if (gTimeActive == 1) {
+        id __tv1 = LTFindNativeTimeView();
+        if ([__tv1 isKindOfClass:[UIView class]]) LTNRestoreTimeView((UIView *)__tv1);
         // ===================== 时间1：LockTime 普通自定义时间（v1.1.0-6 原逻辑，零回归） =====================
         // 先停掉时间2的回缩动画并清空 BT 自绘通道，让 gHourLabel 回到 UILabel 原生绘制
         BTShrinkStopLink();
@@ -8654,6 +8659,9 @@ static void startTimerIfNeeded(void) {
         // 通知/音乐卡片出现/消失检测（内部 0.2s 节流，命中后驱动回缩动画）
         BTShrinkPoll();
         gExtraTick++;
+        if ((gExtraTick % 2) == 0 && LTUseNativeStretchMode()) {
+            LTApplyNativeStretchNow();
+        }
         if (gExtraTick % 4 == 0) {
             // 每 ~0.5s 全树发现新实例并补套偏移
             sweepWidgetViews();
@@ -8788,9 +8796,8 @@ static void prefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
 %hook CSProminentTimeView
 static BOOL gTimeRestoring = NO;
 - (void)setHidden:(BOOL)hidden {
-    // 时间1 开启时才强制隐藏原生时间视图；时间1 关闭 / 总开关关闭：
-    // 先主动把容器恢复显示（此前可能被本插件强设 hidden=YES 后系统状态不同步），再放行系统控制
-    if (prefEnabled() && gTimeActive != 0 && !gLTNativeFont2PlusMode) {
+    // 时间1 开启时才强制隐藏原生时间视图；时间2（原生拉长/原生第2+字体）原生时间视图保持显示
+    if (prefEnabled() && gTimeActive == 1) {
         hidden = YES;
         %orig;
     } else {
@@ -8804,7 +8811,7 @@ static BOOL gTimeRestoring = NO;
 }
 - (void)layoutSubviews {
     %orig;
-    if (prefEnabled() && gTimeActive != 0 && !gLTNativeFont2PlusMode) {
+    if (prefEnabled() && gTimeActive == 1) {
         [(UIView *)self setHidden:YES];
     } else if (!gTimeRestoring) {
         if ([(UIView *)self isHidden]) { gTimeRestoring = YES; [(UIView *)self setHidden:NO]; gTimeRestoring = NO; }

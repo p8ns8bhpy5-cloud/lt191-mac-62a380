@@ -1,5 +1,5 @@
 //
-// LockTimePB.m —— 漾时 LockTime v191 PosterBoard 原生编辑联动模块
+// LockTimePB.m —— 漾时 LockTime v192 PosterBoard 原生编辑联动模块（原生字体拉长+原生色滑杆改玻璃强度，无自绘时钟）
 // 仅注入 com.apple.PosterBoard（配套 LockTimePB.plist）。
 // 纯 runtime 方法替换（method_setImplementation / class_addMethod），不链接 CydiaSubstrate / libellekit。
 //
@@ -25,6 +25,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 #import <math.h>
+#import "LTNativeStretch.h"
 
 static NSString * const kPBPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist";
 static NSString * const kPBStatePath = @"/var/mobile/Library/LockTime.editstate.plist";
@@ -84,6 +85,12 @@ static CGFloat gPBDragStartHGHT = 100.0;
 static CGFloat gPBDragStartY = 0.0;
 static BOOL gPBDragging = NO;
 
+static CGFloat gPBGlassStrength = 65.0; // 0~100 玻璃强度百分比
+static BOOL gPBGlassEnabled = YES;
+static BOOL sPBSettingGlassSliderValue = NO;
+static const void *kPBNativeGlassTagKey = &kPBNativeGlassTagKey;
+static const void *kPBNativeGlassInitKey = &kPBNativeGlassInitKey;
+
 static NSDictionary *gPBAxes = nil;
 static NSURL *gPBFontURL = nil;
 static NSArray<UIView *> *gPBLastFontRow = nil;
@@ -98,6 +105,9 @@ static void PBScanAndAttachColorPickers(void);
 static void PBApplyFontModeVisuals(void);
 static void PBPositionHandleAndStretchReticle(void);
 static void PBApplyPBTime2FontAndLayout(void);
+static void PBSetNativeTimeSuppressed(UIView *host, BOOL suppress);
+static UIView *PBFindEditorDisplayHost(void);
+static UIView *PBFindProminentTimeViewInHost(UIView *host);
 static void PBWriteFontIdxPrefs(NSInteger idx, NSString *reason);
 static NSArray<UIView *> *PBDetectFontCardRow(UIView *fcView);
 static NSInteger PBMatchFontIndexFromConfig(id cfg, NSArray<UIView *> *row);
@@ -417,142 +427,7 @@ static NSArray<UIColor *> *PBGradientColors(NSInteger preset) {
 }
 
 // ===================== PosterBoard 自绘时间2 Label =====================
-@interface PBTime2Label : UILabel
-@property (nonatomic, copy) NSString *btText;
-@property (nonatomic, strong) UIFont *btFont;
-@property (nonatomic, strong) UIColor *btColor;
-@property (nonatomic, assign) CGFloat btTopInBounds;
-@property (nonatomic, assign) CGFloat btTopRelBaseline;
-@property (nonatomic, assign) CGFloat btMinYRelBaseline;
-@property (nonatomic, assign) CGFloat btLineWidth;
-@property (nonatomic, assign) NSInteger btGradientPreset;
-- (CGRect)pbInkRectInWindow;
-@end
-
-@implementation PBTime2Label
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.backgroundColor = UIColor.clearColor;
-        self.opaque = NO;
-        self.userInteractionEnabled = NO;
-        self.clipsToBounds = NO;
-        _btColor = UIColor.whiteColor;
-        _btGradientPreset = -1;
-    }
-    return self;
-}
-- (void)setBtText:(NSString *)s { _btText = [s copy]; [self setNeedsDisplay]; }
-- (void)setBtFont:(UIFont *)f { _btFont = f; [self setNeedsDisplay]; }
-- (void)setBtColor:(UIColor *)c { _btColor = c; [self setNeedsDisplay]; }
-- (void)setBtGradientPreset:(NSInteger)p { _btGradientPreset = p; [self setNeedsDisplay]; }
-
-- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)n {
-    (void)n;
-    if (!self.btText.length || !self.btFont) return [super textRectForBounds:bounds limitedToNumberOfLines:n];
-    return bounds;
-}
-
-- (CGRect)pbInkRectInWindow {
-    if (!self.superview) return CGRectZero;
-    CGFloat h = self.btTopRelBaseline - self.btMinYRelBaseline;
-    if (h <= 0.0) h = self.btFont.lineHeight * 0.7;
-    CGFloat w = self.btLineWidth > 0.0 ? self.btLineWidth : self.bounds.size.width * 0.8;
-    CGRect local = CGRectMake((self.bounds.size.width - w) * 0.5, self.btTopInBounds, w, h);
-    return [self convertRect:local toView:nil];
-}
-
-- (void)drawTextInRect:(CGRect)rect {
-    if (!self.btText.length || !self.btFont) { [super drawTextInRect:rect]; return; }
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) return;
-    CGFloat topRel = self.btTopRelBaseline > 0.0 ? self.btTopRelBaseline : self.btFont.ascender;
-    CGFloat baselineY = rect.size.height - self.btTopInBounds - topRel;
-
-    if (self.btGradientPreset >= 0) {
-        NSDictionary *attrs = @{ (id)kCTFontAttributeName: self.btFont };
-        NSAttributedString *as = [[NSAttributedString alloc] initWithString:self.btText attributes:attrs];
-        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-        if (!line) return;
-        CGFloat lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-        CGFloat originX = (rect.size.width - lineW) * 0.5;
-        CGFloat baselineYView = self.btTopInBounds + topRel;
-        CGMutablePathRef unionPath = CGPathCreateMutable();
-        NSArray *runs = (__bridge_transfer NSArray *)CTLineGetGlyphRuns(line);
-        for (id runObj in runs) {
-            CTRunRef run = (__bridge CTRunRef)runObj;
-            CFIndex cnt = CTRunGetGlyphCount(run);
-            if (cnt <= 0) continue;
-            CTRunStatus st = CTRunGetStatus(run);
-            CGPoint *positions = (CGPoint *)calloc((size_t)cnt, sizeof(CGPoint));
-            CGGlyph *glyphs = (CGGlyph *)calloc((size_t)cnt, sizeof(CGGlyph));
-            CFRange range = CFRangeMake(0, cnt);
-            if (!(st & kCTRunStatusRightToLeft)) CTRunGetPositions(run, range, positions);
-            CTRunGetGlyphs(run, range, glyphs);
-            CFDictionaryRef runAttrs = CTRunGetAttributes(run);
-            CTFontRef runFont = (CTFontRef)CFDictionaryGetValue(runAttrs, kCTFontAttributeName);
-            if (!runFont) runFont = (__bridge CTFontRef)self.btFont;
-            for (CFIndex i = 0; i < cnt; i++) {
-                CGPathRef gp = CTFontCreatePathForGlyph(runFont, glyphs[i], NULL);
-                if (!gp) continue;
-                CGPoint p = positions[i];
-                CGAffineTransform tr = CGAffineTransformMake(1.0, 0.0, 0.0, -1.0, originX + (CGFloat)p.x, baselineYView - (CGFloat)p.y);
-                CGPathAddPath(unionPath, &tr, gp);
-                CGPathRelease(gp);
-            }
-            free(positions);
-            free(glyphs);
-        }
-        CFRelease(line);
-        if (!CGPathIsEmpty(unionPath)) {
-            CGContextSaveGState(ctx);
-            CGContextAddPath(ctx, unionPath);
-            CGContextClip(ctx);
-            NSArray<UIColor *> *cols = PBGradientColors(self.btGradientPreset);
-            NSMutableArray *cgCols = [NSMutableArray array];
-            for (UIColor *c in cols) [cgCols addObject:(id)c.CGColor];
-            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-            CGGradientRef grad = CGGradientCreateWithColors(space, (__bridge CFArrayRef)cgCols, NULL);
-            if (grad) {
-                CGPoint sp, ep;
-                if (self.btGradientPreset == 0) {
-                    sp = CGPointMake(originX, self.btTopInBounds + (topRel - self.btMinYRelBaseline) * 0.5);
-                    ep = CGPointMake(originX + lineW, sp.y);
-                } else {
-                    sp = CGPointMake(0.0, 0.0);
-                    ep = CGPointMake(rect.size.width, rect.size.height);
-                }
-                CGContextDrawLinearGradient(ctx, grad, sp, ep, 0);
-                CGGradientRelease(grad);
-            }
-            CGColorSpaceRelease(space);
-            CGContextRestoreGState(ctx);
-        }
-        CGPathRelease(unionPath);
-        return;
-    }
-
-    CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, 0.0, rect.size.height);
-    CGContextScaleCTM(ctx, 1.0, -1.0);
-    NSDictionary *attrs = @{
-        (id)kCTFontAttributeName: self.btFont,
-        (id)kCTForegroundColorAttributeName: (__bridge id)(self.btColor ?: UIColor.whiteColor).CGColor
-    };
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:self.btText attributes:attrs];
-    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-    if (line) {
-        CGFloat lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-        CGFloat x = (rect.size.width - lineW) * 0.5;
-        CGContextSetTextPosition(ctx, x, baselineY);
-        CTLineDraw(line, ctx);
-        CFRelease(line);
-    }
-    CGContextRestoreGState(ctx);
-}
-@end
-
-// ===================== 预览时间2 绘制与原生时间隐藏 =====================
+// ---- 恢复原版查找辅助函数 ----
 static UIView *PBFindProminentTimeViewInHost(UIView *host) {
     if (!host) return nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:host];
@@ -580,128 +455,47 @@ static UIView *PBFindEditorDisplayHost(void) {
     return tv ? tv.superview : nil;
 }
 
-static NSString *PBCurrentTimeText(void) {
+// ===================== 192：原生 CSProminentTimeView 字体拉长（零自绘时钟 label、零压原生透明） =====================
+static void PBApplyPBTime2FontAndLayout(void) {
     @try {
         UIView *host = gPBLabelHost;
-        if (host) {
-            UIView *tv = PBFindProminentTimeViewInHost(host);
-            id ts = PBCallObject(tv, NSSelectorFromString(@"timeString"));
-            if ([ts isKindOfClass:[NSString class]] && ((NSString *)ts).length >= 3) return ts;
-            id strObj = PBCallObject(tv, @selector(text));
-            if ([strObj isKindOfClass:[NSString class]] && ((NSString *)strObj).length >= 3) return strObj;
+        if (!host || !host.window) {
+            host = PBFindEditorDisplayHost();
+            if (host) gPBLabelHost = host;
+        }
+        UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
+        if (!tv && gPBRootVC && gPBRootVC.isViewLoaded) {
+            tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
+        }
+        if (!tv) return;
+        NSNumber *origOp = objc_getAssociatedObject(tv, kPBNativeTimeOrigOpacityKey);
+        tv.layer.opacity = origOp ? (float)MAX(0.99, origOp.floatValue) : 1.0f;
+        tv.clipsToBounds = NO;
+
+        if (gPBSessionActive && gPBSelectedFontIdx == 0) {
+            if (tv.hidden) tv.hidden = NO;
+            if (tv.alpha < 0.99) tv.alpha = 1.0;
+            if (tv.layer.opacity < 0.99) tv.layer.opacity = 1.0f;
+            for (UIView *v = tv.superview; v && v != gPBRootVC.view; v = v.superview) {
+                NSString *cn = NSStringFromClass([v class]) ?: @"";
+                if ([cn containsString:@"Prominent"] || [cn containsString:@"Editor"] || [cn containsString:@"Poster"]) v.clipsToBounds = NO;
+            }
+            LTNApplyToTimeView(tv);
+            LTNGlassSyncOnTimeView(tv);
+        } else {
+            LTNRestoreTimeView(tv);
         }
     } @catch (__unused NSException *e) {}
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.dateFormat = @"HH:mm";
-    return [fmt stringFromDate:[NSDate date]];
 }
 
-static UIFont *PBGetNativeTimeFont(UIView *tv) {
-    if (!tv) return nil;
-    SEL sels[4] = { NSSelectorFromString(@"primaryFont"), NSSelectorFromString(@"baseFont"), @selector(font), NSSelectorFromString(@"selectedFont") };
-    for (int i = 0; i < 4; i++) {
-        id f = PBCallObject(tv, sels[i]);
-        if ([f isKindOfClass:[UIFont class]]) return f;
-    }
-    for (UIView *sub in tv.subviews) {
-        if ([sub isKindOfClass:[UILabel class]]) {
-            UIFont *f = [(UILabel *)sub font];
-            if (f) return f;
-        }
-    }
-    return nil;
-}
-
-static PBTime2Label *PBGetTime2LabelOnHost(UIView *host) {
-    if (!host) return nil;
-    PBTime2Label *lbl = objc_getAssociatedObject(host, kPBLabelAssocKey);
-    if (!lbl) {
-        lbl = [[PBTime2Label alloc] initWithFrame:host.bounds];
-        objc_setAssociatedObject(host, kPBLabelAssocKey, lbl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (lbl.superview != host) [host addSubview:lbl];
-    return lbl;
-}
-
-static void PBApplyPBTime2FontAndLayout(void) {
-    UIView *host = gPBLabelHost;
-    if (!host || !host.window) return;
-    PBTime2Label *lbl = PBGetTime2LabelOnHost(host);
-    if (!lbl) return;
-
-    NSString *timeText = PBCurrentTimeText();
-    lbl.btText = timeText;
-    UIFont *vf = PBMakeFont(gPBFontSize, gPBHght, gPBWidthAxis, gPBWeight);
-    if (!vf) vf = [UIFont systemFontOfSize:gPBFontSize weight:UIFontWeightRegular];
-    lbl.btFont = vf;
-    lbl.btColor = gPBColor ?: UIColor.whiteColor;
-    lbl.btGradientPreset = gPBGradientPreset;
-
-    CGFloat mn = 0.0, mx = 0.0;
-    PBMeasureInk(vf, &mn, &mx, timeText);
-    if (mx <= 0.0) PBMeasureInk(vf, &mn, &mx, @"10:88");
-    lbl.btTopRelBaseline = (mx > 0.0 ? mx : gPBFontSize * 0.72);
-    lbl.btMinYRelBaseline = mn;
-
-    NSDictionary *attrs = @{ (id)kCTFontAttributeName: vf };
-    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:timeText attributes:attrs]);
-    CGFloat lineW = line ? (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL) : host.bounds.size.width * 0.7;
-    if (line) CFRelease(line);
-    lbl.btLineWidth = lineW;
-
-    CGFloat labelH = ceil(gPBFontSize * 2.4);
-    CGFloat labelW = MAX(host.bounds.size.width, lineW + 40.0);
-    UIView *tv = PBFindProminentTimeViewInHost(host);
-    CGFloat targetGlyphTopWin = -1.0;
-    if (tv) {
-        CGRect tvWin = [tv convertRect:tv.bounds toView:nil];
-        UIFont *nf = PBGetNativeTimeFont(tv);
-        if (nf && tvWin.size.height > 10.0) {
-            CGFloat natMn = 0.0, natMx = 0.0;
-            PBMeasureInk(nf, &natMn, &natMx, @"10:88");
-            CGFloat natInkH = (natMx - natMn) > 10.0 ? (natMx - natMn) : nf.capHeight;
-            CGFloat natAsc = nf.ascender, natDesc = -nf.descender;
-            CGFloat natLineH = natAsc + natDesc;
-            CGFloat topInsideLineBox = (tvWin.size.height - natLineH) * 0.5 + (natAsc - natInkH);
-            if (topInsideLineBox >= -20.0 && topInsideLineBox < tvWin.size.height * 0.6) {
-                targetGlyphTopWin = tvWin.origin.y + topInsideLineBox;
-            }
-        }
-        if (targetGlyphTopWin < 0.0) targetGlyphTopWin = tvWin.origin.y + tvWin.size.height * 0.16;
-        CGPoint hostOriginWin = [host convertPoint:CGPointZero toView:nil];
-        CGFloat localCX = CGRectGetMidX(tvWin) - hostOriginWin.x;
-        CGFloat labelX = localCX - labelW * 0.5;
-        if (labelW <= host.bounds.size.width + 2.0) labelX = (host.bounds.size.width - labelW) * 0.5;
-        CGFloat localTop = targetGlyphTopWin - hostOriginWin.y - (gPBFontSize * 0.04);
-        lbl.frame = CGRectMake(labelX, localTop, labelW, labelH);
-    } else {
-        CGFloat labelX = host.bounds.size.width * gPBCenterX - labelW * 0.5;
-        lbl.frame = CGRectMake(labelX, gPBTopY - (gPBFontSize * 0.04), labelW, labelH);
-    }
-    lbl.btTopInBounds = gPBFontSize * 0.04;
-    [host bringSubviewToFront:lbl];
-    [lbl setNeedsDisplay];
-}
-
+// 192 起原生时间永不隐藏；保留本函数仅为兼容旧调用点，任何调用都会确保原生透明度/可见性恢复
 static void PBSetNativeTimeSuppressed(UIView *host, BOOL suppress) {
-    if (!host) return;
-    UIView *tv = PBFindProminentTimeViewInHost(host);
+    (void)suppress;
+    UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
     if (!tv) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (suppress) {
-        NSNumber *origOp = objc_getAssociatedObject(tv, kPBNativeTimeOrigOpacityKey);
-        if (!origOp) {
-            origOp = @((float)tv.layer.opacity);
-            objc_setAssociatedObject(tv, kPBNativeTimeOrigOpacityKey, origOp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        tv.layer.opacity = 0.0f; // 只压 timeView 自身 layer（层叠透明自动遮住全部子视图），不动子层原 opacity
-    } else {
-        NSNumber *origOp = objc_getAssociatedObject(tv, kPBNativeTimeOrigOpacityKey);
-        tv.layer.opacity = origOp ? (float)origOp.floatValue : 1.0f;
-        objc_setAssociatedObject(tv, kPBNativeTimeOrigOpacityKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [CATransaction commit];
+    if (tv.hidden) tv.hidden = NO;
+    if (tv.layer.opacity < 0.99) tv.layer.opacity = 1.0f;
+    if (tv.alpha < 0.99) tv.alpha = 1.0;
 }
 
 // ===================== 原生 reticle 时间框拉伸（只改原生框，不画外框） =====================
@@ -968,6 +762,11 @@ static PBHandleController *gPBHandleCtrl = nil;
             PBPositionHandleAndStretchReticle();
 
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            static NSTimeInterval sLastDragHghtPrefWrite = 0.0;
+            if (pan.state == UIGestureRecognizerStateChanged && now - sLastDragHghtPrefWrite >= 0.25) {
+                sLastDragHghtPrefWrite = now;
+                PBMergePrefs(@{ @"BTHeight": @((NSInteger)lround(newH)) }, NO);
+            }
             if (pushChanged || now - gPBLastStateWriteAt >= 0.032 || pan.state != UIGestureRecognizerStateChanged) {
                 gPBLastStateWriteAt = now;
                 PBUpdateState(@{
@@ -981,6 +780,7 @@ static PBHandleController *gPBHandleCtrl = nil;
                        pan.state == UIGestureRecognizerStateEnded ? @"Ended" : @"Cancel", newH, dy, slope, gPBWidgetsPushedBottom]);
                 gPBDragging = NO;
                 [self restoreEditorGestures];
+                PBPositionHandleAndStretchReticle();
             }
         }
     } @catch (__unused NSException *e) {
@@ -1002,71 +802,68 @@ static void PBPositionHandleAndStretchReticle(void) {
     if (sInPBLayoutSync) return;
     sInPBLayoutSync = YES;
     @try {
-    UIViewController *vc = gPBRootVC;
-    if (!vc || !vc.isViewLoaded || !vc.view || !vc.view.window || !gPBSessionActive) {
-        [gPBHandleCtrl hideHandle];
-        return;
-    }
-    PBApplyPBTime2FontAndLayout();
-    BOOL font1 = (gPBSelectedFontIdx == 0);
+        UIViewController *vc = gPBRootVC;
+        if (!vc || !vc.isViewLoaded || !vc.view || !vc.view.window || !gPBSessionActive) {
+            [gPBHandleCtrl hideHandle];
+            return;
+        }
+        PBApplyPBTime2FontAndLayout();
+        BOOL font1 = (gPBSelectedFontIdx == 0);
+        UIView *host = gPBLabelHost;
+        UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
+        if (!tv && vc.view) tv = PBFindProminentTimeViewInHost(vc.view);
 
-    UIView *host = gPBLabelHost;
-    PBTime2Label *lbl = host ? objc_getAssociatedObject(host, kPBLabelAssocKey) : nil;
-    CGRect inkWin = lbl ? [lbl pbInkRectInWindow] : CGRectZero;
-    UIView *ret = PBFindTitleReticle(vc, host);
-    if (ret) PBStoreReticleOriginal(ret);
-    NSValue *origRetVal = ret ? objc_getAssociatedObject(ret, kPBRetOrigFrameKey) : nil;
+        UIView *ret = PBFindTitleReticle(vc, host);
+        if (ret) PBStoreReticleOriginal(ret);
 
-    if (!font1) {
-        [gPBHandleCtrl hideHandle];
-        PBApplyReticleStretch(0.0, NO);
-        PBSetNativeTimeSuppressed(host, NO);
-        if (lbl) lbl.hidden = YES;
-        return;
-    }
+        if (!font1 || !tv) {
+            [gPBHandleCtrl hideHandle];
+            PBApplyReticleStretch(0.0, NO);
+            if (tv) LTNRestoreTimeView(tv);
+            return;
+        }
 
-    PBSetNativeTimeSuppressed(host, YES);
-    if (lbl) lbl.hidden = NO;
+        // 原生时间视图已承载 axs66 拉长字形；原生 reticle 框底部贴合当前字形墨底 + 13pt 留白
+        CGRect inkWin = LTNInkRectInWindowForTimeView(tv);
+        if (CGRectIsEmpty(inkWin)) inkWin = [tv convertRect:tv.bounds toView:nil];
+        CGFloat targetBoxBottomWin = CGRectGetMaxY(inkWin) + 13.0;
+        PBApplyReticleStretch(targetBoxBottomWin, YES);
 
-    CGFloat targetBoxBottomWin = CGRectGetMaxY(inkWin) + 13.0;
-    PBApplyReticleStretch(targetBoxBottomWin, YES);
+        [gPBHandleCtrl ensureHandleInRootView:vc.view];
+        UIView *btn = gPBHandleView;
+        if (!btn) return;
+        btn.hidden = NO;
 
-    [gPBHandleCtrl ensureHandleInRootView:vc.view];
-    UIView *btn = gPBHandleView;
-    if (!btn) return;
-    btn.hidden = NO;
+        // 把手弧线中心 (19.7,19.7) 精确压在原生框右下角顶点（与 SB 真机已验证公式一致）
+        CGRect retWin = ret ? [ret convertRect:ret.bounds toView:nil] : CGRectZero;
+        CGFloat boxRightWin = (retWin.size.width > 40.0) ? CGRectGetMaxX(retWin) : (CGRectGetMaxX(inkWin) + 22.0);
+        CGFloat boxBotWin = (retWin.size.height > 10.0) ? CGRectGetMaxY(retWin) : targetBoxBottomWin;
+        CGFloat ox = boxRightWin - 19.7;
+        CGFloat oy = boxBotWin - 19.7;
+        CGPoint localO = [vc.view convertPoint:CGPointMake(ox, oy) fromView:nil];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        btn.frame = CGRectMake(localO.x, localO.y, 32.0, 32.0);
+        [CATransaction commit];
+        [vc.view bringSubviewToFront:btn];
 
-    CGFloat boxRightWin = CGRectGetMaxX(inkWin) + 22.0;
-    if (ret && origRetVal) {
-        CGRect origWin = [ret.superview convertRect:origRetVal.CGRectValue toView:nil];
-        if (origWin.size.width > 40.0) boxRightWin = CGRectGetMaxX(origWin);
-    }
-    CGFloat ox = boxRightWin - 16.0;
-    CGFloat oy = CGRectGetMaxY(inkWin) - 12.0;
-    CGPoint localO = [vc.view convertPoint:CGPointMake(ox, oy) fromView:nil];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    btn.frame = CGRectMake(localO.x, localO.y, 32.0, 32.0);
-    [CATransaction commit];
-    [vc.view bringSubviewToFront:btn];
-
-    static NSTimeInterval sLastPosLog = 0.0;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sLastPosLog > 1.5) {
-        sLastPosLog = now;
-        PBLog([NSString stringWithFormat:@"[HANDLE] pos win=(%.1f,%.1f) inkBottom=%.1f boxRight=%.1f HGHT=%.0f ret=%@",
-              ox, oy, CGRectGetMaxY(inkWin), boxRightWin, gPBHght, ret ? NSStringFromCGRect(ret.frame) : @"nil"]);
-    }
+        static NSTimeInterval sLastPosLog = 0.0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - sLastPosLog > 2.0) {
+            sLastPosLog = now;
+            PBLog([NSString stringWithFormat:@"[HANDLE] pos win=(%.1f,%.1f) inkBottom=%.1f retBottom=%.1f HGHT=%.0f",
+                  ox, oy, CGRectGetMaxY(inkWin), boxBotWin, gPBHght]);
+        }
     } @finally { sInPBLayoutSync = NO; }
 }
 
 static void PBApplyFontModeVisuals(void) {
+    if (!gPBSessionActive) return;
     UIView *host = gPBLabelHost;
-    if (!host) return;
+    UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
+    if (!tv && gPBRootVC && gPBRootVC.isViewLoaded) tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
     if (gPBSelectedFontIdx > 0) {
-        PBTime2Label *lbl = objc_getAssociatedObject(host, kPBLabelAssocKey);
-        if (lbl) lbl.hidden = YES;
-        PBSetNativeTimeSuppressed(host, NO);
+        if (tv) LTNRestoreTimeView(tv);
         PBApplyReticleStretch(0.0, NO);
         [gPBHandleCtrl hideHandle];
     } else {
@@ -1298,83 +1095,28 @@ static void PBScanFontCards(void) {
 }
 
 // ===================== 玻璃强度滑杆（原位替换原生色滑杆）+ 彩虹渐变圆点 =====================
-@interface PBGlassSliderRow : UIView
-@property (nonatomic, strong) UISlider *slider;
-@property (nonatomic, strong) UILabel *tagLabel;
-@property (nonatomic, strong) UILabel *valLabel;
-@property (nonatomic, assign) CGFloat rowHeight;
-@end
-
-@implementation PBGlassSliderRow
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.backgroundColor = UIColor.clearColor;
-        _rowHeight = 40.0;
-        _tagLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, 34, 40)];
-        _tagLabel.text = @"玻璃";
-        _tagLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
-        _tagLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.82];
-        [self addSubview:_tagLabel];
-
-        _valLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 36, 40)];
-        _valLabel.textAlignment = NSTextAlignmentRight;
-        _valLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightRegular];
-        _valLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
-        [self addSubview:_valLabel];
-
-        _slider = [[UISlider alloc] initWithFrame:CGRectZero];
-        _slider.minimumValue = 0.0f;
-        _slider.maximumValue = 100.0f;
-        _slider.continuous = YES;
-        _slider.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.85];
-        _slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.28];
-        [self addSubview:_slider];
-    }
-    return self;
-}
-- (CGSize)intrinsicContentSize {
-    return CGSizeMake(UIViewNoIntrinsicMetric, self.rowHeight > 0 ? self.rowHeight : 40.0);
-}
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    self.tagLabel.frame = CGRectMake(14.0, 0, 34.0, h);
-    self.valLabel.frame = CGRectMake(w - 46.0, 0, 34.0, h);
-    self.slider.frame = CGRectMake(50.0, 0, MAX(40.0, w - 102.0), h);
-}
-@end
-
-@interface PBRainbowTarget : NSObject
-+ (instancetype)shared;
-- (void)glassChanged:(UISlider *)s;
-- (void)glassTouchUp:(UISlider *)s;
-- (void)rainbowTap:(UIButton *)btn;
-@end
-static PBRainbowTarget *gPBRainbowTarget = nil;
-static NSTimeInterval gPBLastGlassPostAt = 0.0;
-
 @implementation PBRainbowTarget
 + (instancetype)shared {
     if (!gPBRainbowTarget) gPBRainbowTarget = [[PBRainbowTarget alloc] init];
     return gPBRainbowTarget;
 }
 - (void)applyGlassPct:(CGFloat)pct touchUp:(BOOL)up sender:(UISlider *)s {
+    (void)s;
     pct = MAX(0.0, MIN(100.0, round(pct)));
-    PBGlassSliderRow *row = (PBGlassSliderRow *)s.superview;
-    if ([row isKindOfClass:[PBGlassSliderRow class]]) {
-        row.valLabel.text = [NSString stringWithFormat:@"%.0f%%", pct];
-    }
+    gPBGlassStrength = pct;
+    gPBGlassEnabled = (pct > 0.5);
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     BOOL shouldPost = up || (now - gPBLastGlassPostAt >= 0.12);
     if (shouldPost) gPBLastGlassPostAt = now;
     PBMergePrefs(@{
         @"GlassStrength": @((NSInteger)pct),
-        @"GlassEnabled": @(pct > 0.5 ? 1 : 0)
+        @"GlassEnabled": @(gPBGlassEnabled ? 1 : 0)
     }, shouldPost);
-    if (up) {
-        PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 玻璃强度松手 pct=%.0f", pct]);
-    }
+    // 立即刷新 PosterBoard 预览与锁屏原生时间玻璃强度
+    UIView *tv = gPBLabelHost ? PBFindProminentTimeViewInHost(gPBLabelHost) : nil;
+    if (!tv && gPBRootVC && gPBRootVC.isViewLoaded) tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
+    if (tv) LTNGlassSyncOnTimeView(tv);
+    if (up) PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 原生色滑杆驱动玻璃强度 pct=%.0f", pct]);
 }
 - (void)glassChanged:(UISlider *)s { [self applyGlassPct:s.value touchUp:NO sender:s]; }
 - (void)glassTouchUp:(UISlider *)s { [self applyGlassPct:s.value touchUp:YES sender:s]; }
@@ -1385,10 +1127,26 @@ static NSTimeInterval gPBLastGlassPostAt = 0.0;
     gPBLastRainbowTapAt = now;
     NSInteger next = (gPBGradientPreset + 1) % 4;
     gPBGradientPreset = next;
-    PBMergePrefs(@{ @"GradientPreset": @(next) }, YES);
-    PBApplyPBTime2FontAndLayout();
+    // 192：彩虹圆点不再自绘渐变文字，改为映射预设代表纯色并写入原生文本颜色（原生 label 自行染色）
+    static NSString *hexes[4] = { @"FF5E7E", @"D490CA", @"4FACFE", @"FFB53D" };
+    NSString *hx = hexes[next % 4];
+    UIColor *col = PBColorFromHex(hx, 1.0);
+    PBMergePrefs(@{ @"GradientPreset": @(next), @"BTColorHex": hx }, YES);
+    if (col) {
+        UIView *host = gPBLabelHost;
+        UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
+        if (tv) {
+            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:tv];
+            while (stack.count) {
+                UIView *v = stack.lastObject; [stack removeLastObject];
+                if ([v isKindOfClass:[UILabel class]]) ((UILabel *)v).textColor = col;
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+            }
+            LTNGlassSyncOnTimeView(tv);
+        }
+    }
     [btn.superview setNeedsLayout];
-    PBLog([NSString stringWithFormat:@"[GRADIENT] 彩虹圆点点击 -> preset=%ld", (long)next]);
+    PBLog([NSString stringWithFormat:@"[GRADIENT] 彩虹圆点点击 -> preset=%ld 原生代表色 #%@", (long)next, hx]);
 }
 @end
 
@@ -1435,7 +1193,7 @@ static UIView *PBFindDotRowInside(UIView *root, NSInteger *outCount) {
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
         UIView *v = stack.lastObject; [stack removeLastObject];
-        if ([v isKindOfClass:[UISlider class]] || [v isKindOfClass:[PBGlassSliderRow class]]) continue;
+        if ([v isKindOfClass:[UISlider class]]) continue;
         BOOL hasSliderChild = NO;
         for (UIView *s in v.subviews) if ([s isKindOfClass:[UISlider class]]) hasSliderChild = YES;
         if (hasSliderChild) continue;
@@ -1484,7 +1242,7 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
         UISlider *bestInStack = nil;
         CGFloat bestStackY = -1.0;
         for (UIView *arr in stack.arrangedSubviews) {
-            if ([arr isKindOfClass:[PBGlassSliderRow class]]) continue;
+            if (arr.tag == 0x5241494E) continue;
             if (arr.tag == 0x5241494E) continue;
             // 若 arr 内嵌套的是 LG 的 LSMaterialControls 则跳过
             NSMutableArray<UIView *> *subStack = [NSMutableArray arrayWithObject:arr];
@@ -1514,7 +1272,7 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
     NSMutableArray<UIView *> *bfs = [NSMutableArray arrayWithObject:vcView];
     while (bfs.count) {
         UIView *v = bfs.lastObject; [bfs removeLastObject];
-        if ([v isKindOfClass:[PBGlassSliderRow class]]) continue;
+        
         if ([v isKindOfClass:[UISlider class]]) {
             UISlider *s = (UISlider *)v;
             if (s.isHidden || s.alpha < 0.1 || !s.window) continue;
@@ -1527,6 +1285,69 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
         for (UIView *sub in v.subviews) [bfs addObject:sub];
     }
     return best;
+}
+
+// ===================== 192：原生底部颜色渐变滑杆原位接管（不隐藏原生行、不插自绘行） =====================
+static void PBSetNativeGlassSliderValue(UISlider *s, CGFloat val) {
+    if (!s) return;
+    sPBSettingGlassSliderValue = YES;
+    s.value = (float)val;
+    sPBSettingGlassSliderValue = NO;
+}
+
+static void PBNativeGlassSliderApplyValue(UISlider *s, CGFloat pct, BOOL touchUp) {
+    if (!s) return;
+    pct = MAX(0.0, MIN(100.0, round(pct)));
+    gPBGlassStrength = pct;
+    gPBGlassEnabled = (pct > 0.5);
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    BOOL shouldPost = touchUp || (now - gPBLastGlassPostAt >= 0.12);
+    if (shouldPost) gPBLastGlassPostAt = now;
+    PBMergePrefs(@{ @"GlassStrength": @((NSInteger)pct), @"GlassEnabled": @(gPBGlassEnabled ? 1 : 0) }, shouldPost);
+
+    UIView *host = gPBLabelHost;
+    UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
+    if (!tv && gPBRootVC && gPBRootVC.isViewLoaded) tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
+    if (tv) LTNGlassSyncOnTimeView(tv);
+    if (touchUp) PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] 原生色滑杆改玻璃强度 touchUp value=%.1f -> strength=%.0f", (double)s.value, pct]);
+}
+
+static IMP sPBOrigUISliderSetValue = NULL;
+static IMP sPBOrigUISliderSetValueAnim = NULL;
+static IMP sPBOrigControlSendActions = NULL;
+
+static void PBH_UISliderSetValue(id self, SEL _cmd, float value) {
+    // 非拖动状态下，原生样式引擎尝试把颜色 alpha(0~1) 写回滑杆 -> 拦截，保持玻璃强度位置
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue &&
+        !((UISlider *)self).isTracking && value >= -0.01 && value <= 1.001) {
+        return;
+    }
+    if (sPBOrigUISliderSetValue) ((void (*)(id, SEL, float))sPBOrigUISliderSetValue)(self, _cmd, value);
+}
+
+static void PBH_UISliderSetValueAnimated(id self, SEL _cmd, float value, BOOL animated) {
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue &&
+        !((UISlider *)self).isTracking && value >= -0.01 && value <= 1.001) {
+        return;
+    }
+    if (sPBOrigUISliderSetValueAnim) ((void (*)(id, SEL, float, BOOL))sPBOrigUISliderSetValueAnim)(self, _cmd, value, animated);
+}
+
+static void PBH_UIControlSendActions(id self, SEL _cmd, UIControlEvents controlEvents) {
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && [self isKindOfClass:[UISlider class]]) {
+        UISlider *s = (UISlider *)self;
+        if (controlEvents & UIControlEventValueChanged) {
+            PBNativeGlassSliderApplyValue(s, (CGFloat)s.value, NO);
+        }
+        // 剥离原生改色事件的 ValueChanged / TouchUpInside / TouchUpOutside，原生改色 target 100% 收不到
+        UIControlEvents pass = controlEvents & ~(UIControlEventValueChanged | UIControlEventTouchUpInside | UIControlEventTouchUpOutside);
+        if ((controlEvents & UIControlEventTouchUpInside) || (controlEvents & UIControlEventTouchUpOutside)) {
+            PBNativeGlassSliderApplyValue(s, (CGFloat)s.value, YES);
+        }
+        if (pass != 0 && sPBOrigControlSendActions) ((void (*)(id, SEL, UIControlEvents))sPBOrigControlSendActions)(self, _cmd, pass);
+        return;
+    }
+    if (sPBOrigControlSendActions) ((void (*)(id, SEL, UIControlEvents))sPBOrigControlSendActions)(self, _cmd, controlEvents);
 }
 
 static void PBColorPickerLayout(UIViewController *vc) {
@@ -1595,87 +1416,73 @@ static void PBColorPickerLayout(UIViewController *vc) {
             rainbowBtn.frame = CGRectMake(swatchSize * 2 + 16.0, 0, swatchSize, swatchSize);
         }
 
-        // 2) 原生底部颜色渐变滑杆 -> 原位玻璃强度滑杆（优先复用已缓存的原生滑杆引用，避免隐藏后二次查找串到别的滑杆）
+        // 2) 192：原生底部颜色渐变滑杆“原位保留”并接管为玻璃强度（不隐藏原生行、不插入自绘行、不改面板布局）
         UISlider *nativeColorSlider = objc_getAssociatedObject(vc, kPBNativeSliderCacheKey);
-        if (nativeColorSlider && !nativeColorSlider.window) nativeColorSlider = nil;
+        if (nativeColorSlider && (!nativeColorSlider.window || ![nativeColorSlider isDescendantOfView:vc.view])) nativeColorSlider = nil;
         if (!nativeColorSlider) {
             nativeColorSlider = PBFindBottomNativeColorSlider(vc.view, dotRow, stack);
             if (nativeColorSlider) objc_setAssociatedObject(vc, kPBNativeSliderCacheKey, nativeColorSlider, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (!nativeColorSlider) return;
 
-        NSInteger natArrIdx = NSNotFound;
-        UIView *natArrView = nil;
-        if (stack) {
-            NSArray<UIView *> *arr = stack.arrangedSubviews;
-            for (NSInteger i = 0; i < (NSInteger)arr.count; i++) {
-                if (arr[i] != dotArrView && PBViewContainsView(arr[i], nativeColorSlider)) { natArrIdx = i; natArrView = arr[i]; break; }
-            }
-        }
-
-        PBGlassSliderRow *row = objc_getAssociatedObject(vc, kPBGlassRowAssocKey);
-        if (!row) {
-            row = [[PBGlassSliderRow alloc] initWithFrame:CGRectMake(0, 0, 300, 40)];
-            objc_setAssociatedObject(row.slider, @"PBOwnGlassSlider", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            PBRainbowTarget *t = [PBRainbowTarget shared];
-            [row.slider addTarget:t action:@selector(glassChanged:) forControlEvents:UIControlEventValueChanged];
-            [row.slider addTarget:t action:@selector(glassTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-            objc_setAssociatedObject(vc, kPBGlassRowAssocKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-
-        CGFloat origRowH = 40.0;
-        if (natArrView && natArrView.bounds.size.height > 8.0) origRowH = MAX(30.0, MIN(60.0, natArrView.bounds.size.height));
-        row.rowHeight = origRowH;
-        [row invalidateIntrinsicContentSize];
-        if (!row.slider.isTracking) {
-            NSDictionary *prefs = PBReadPrefs();
-            CGFloat gs = PBNum(prefs, @"GlassStrength", 65.0);
-            row.slider.value = (float)gs;
-            row.valLabel.text = [NSString stringWithFormat:@"%.0f%%", row.slider.value];
+        // 若旧版在同一进程里插过自绘行则移除（192 新进程不会出现，双保险）
+        UIView *oldRow = objc_getAssociatedObject(vc, kPBGlassRowAssocKey);
+        if (oldRow && oldRow.superview) {
+            if (stack && [stack.arrangedSubviews containsObject:oldRow]) [stack removeArrangedSubview:oldRow];
+            [oldRow removeFromSuperview];
         }
 
         [UIView performWithoutAnimation:^{
-            if (stack && natArrView && natArrIdx != NSNotFound) {
-                natArrView.hidden = YES;          // UIStackView 折叠 hidden arrangedSubview，面板高度不变
-                nativeColorSlider.hidden = YES;
-                if (row.superview != stack) {
-                    [stack insertArrangedSubview:row atIndex:natArrIdx];
-                }
-                row.hidden = NO;
-                NSInteger rowIdx = [stack.arrangedSubviews indexOfObject:row];
-                NSInteger curNatIdx = [stack.arrangedSubviews indexOfObject:natArrView];
-                if (rowIdx != NSNotFound && curNatIdx != NSNotFound && rowIdx != curNatIdx && (rowIdx + 1) != curNatIdx) {
-                    [stack removeArrangedSubview:row];
-                    [stack insertArrangedSubview:row atIndex:curNatIdx];
-                }
-                NSLayoutConstraint *wc = objc_getAssociatedObject(row, kPBWidthConstraintKey);
-                if (!wc) {
-                    wc = [row.widthAnchor constraintEqualToAnchor:stack.widthAnchor];
-                    wc.active = YES;
-                    objc_setAssociatedObject(row, kPBWidthConstraintKey, wc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                }
-            } else if (stack) {
-                nativeColorSlider.hidden = YES;
-                NSInteger insertAt = (dotArrIdx != NSNotFound) ? MIN((NSUInteger)(dotArrIdx + 1), stack.arrangedSubviews.count) : stack.arrangedSubviews.count;
-                if (row.superview != stack) [stack insertArrangedSubview:row atIndex:insertAt];
-                row.hidden = NO;
-            } else {
-                nativeColorSlider.hidden = YES;
-                if (row.superview != vc.view) [vc.view addSubview:row];
-                CGRect sr = [nativeColorSlider convertRect:nativeColorSlider.bounds toView:vc.view];
-                row.frame = CGRectMake(sr.origin.x, sr.origin.y, sr.size.width, row.rowHeight);
-                row.hidden = NO;
+            nativeColorSlider.hidden = NO;
+            nativeColorSlider.alpha = 1.0;
+            nativeColorSlider.enabled = YES;
+            nativeColorSlider.userInteractionEnabled = YES;
+            nativeColorSlider.continuous = YES;
+            if (nativeColorSlider.minimumValue > 0.0 || nativeColorSlider.maximumValue < 99.0) {
+                nativeColorSlider.minimumValue = 0.0f;
+                nativeColorSlider.maximumValue = 100.0f;
             }
-            [stack setNeedsLayout];
-            [stack layoutIfNeeded];
+            if (nativeColorSlider.minimumValue != 0.0f || nativeColorSlider.maximumValue != 100.0f) {
+                nativeColorSlider.minimumValue = 0.0f;
+                nativeColorSlider.maximumValue = 100.0f;
+            }
+
+            // 找到原生滑杆所在的 arrangedSubview 行容器，确保它不被折叠/隐藏
+            if (stack) {
+                for (UIView *arr in stack.arrangedSubviews) {
+                    if (arr != dotArrView && PBViewContainsView(arr, nativeColorSlider)) {
+                        if (arr.hidden) arr.hidden = NO;
+                        break;
+                    }
+                }
+            }
+
+            objc_setAssociatedObject(nativeColorSlider, kPBNativeGlassTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            BOOL inited = [objc_getAssociatedObject(nativeColorSlider, kPBNativeGlassInitKey) boolValue];
+            NSDictionary *prefs = PBReadPrefs();
+            CGFloat prefStrength = PBNum(prefs, @"GlassStrength", gPBGlassStrength);
+            if (!inited) {
+                gPBGlassStrength = MAX(0.0, MIN(100.0, prefStrength));
+                gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", 1.0) > 0.5) || gPBGlassStrength > 0.5;
+                if (!gPBGlassEnabled) gPBGlassStrength = 0.0;
+                PBSetNativeGlassSliderValue(nativeColorSlider, gPBGlassStrength);
+                objc_setAssociatedObject(nativeColorSlider, kPBNativeGlassInitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else if (!nativeColorSlider.isTracking && !sPBSettingGlassSliderValue) {
+                CGFloat curVal = nativeColorSlider.value;
+                // 若非跟踪态滑杆被系统改成 0~1 颜色 alpha 或偏离我们的玻璃值，拉回当前玻璃强度
+                if (fabs(curVal - gPBGlassStrength) > 0.8) {
+                    PBSetNativeGlassSliderValue(nativeColorSlider, gPBGlassStrength);
+                }
+            }
         }];
+        if (gPBSelectedFontIdx == 0) LTNGlassSyncOnTimeView(gPBLabelHost ?: PBFindProminentTimeViewInHost(gPBRootVC.view));
 
         static NSTimeInterval sLastPanelLog = 0.0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - sLastPanelLog > 4.0) {
             sLastPanelLog = now;
-            PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 原位替换完成 stack=%@ 隐藏行=%@ idx=%ld 行高=%.1f 彩虹点super=%@",
-                  NSStringFromClass([stack class]), NSStringFromClass([natArrView class]), (long)natArrIdx, row.rowHeight, NSStringFromClass([rainbowBtn.superview class])]);
+            PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 原生色滑杆原位接管成功(改玻璃强度不改色) slider=%@ value=%.1f sup=%@",
+                  NSStringFromClass([nativeColorSlider class]), nativeColorSlider.value, NSStringFromClass([nativeColorSlider.superview class])]);
         }
     } @catch (__unused NSException *e) {
         PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 布局异常：%@", e]);
@@ -1754,6 +1561,8 @@ static void PBSessionBeginOrTouch(UIViewController *vc, NSString *reason) {
         gPBColor = PBColorFromHex(prefs[@"BTColorHex"] ?: @"FFFFFF", 1.0);
         gPBGradientPreset = (NSInteger)PBNum(prefs, @"GradientPreset", -1);
         gPBSelectedFontIdx = MAX(0, (NSInteger)PBNum(prefs, @"NativeTimeFontIdx", 0));
+        gPBGlassStrength = MAX(0.0, MIN(100.0, PBNum(prefs, @"GlassStrength", 65.0)));
+        gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", 0.0) > 0.5);
 
         // 快照：取消编辑时恢复
         NSArray *keys = @[ @"BTHeight", @"BTWeight", @"BTColorHex", @"GlassStrength", @"GlassEnabled", @"NativeTimeFontIdx", @"GradientPreset" ];
@@ -1823,12 +1632,14 @@ static void PBSessionEnd(NSString *reason, BOOL commit) {
         PBMergePrefs(patch, NO);
     }
 
-    // 清理 PosterBoard 内我们的预览/原生框改动（native reticle 恢复原 frame/path）
-    PBSetNativeTimeSuppressed(gPBLabelHost, NO);
+    // 清理 PosterBoard 内我们的预览改动：恢复原字体与 frame、移除玻璃层（原生 reticle 恢复原 frame/path）
     PBApplyReticleStretch(0.0, NO);
     if (gPBLabelHost) {
-        PBTime2Label *lbl = objc_getAssociatedObject(gPBLabelHost, kPBLabelAssocKey);
-        if (lbl) lbl.hidden = YES;
+        UIView *tv = PBFindProminentTimeViewInHost(gPBLabelHost);
+        if (tv) LTNRestoreTimeView(tv);
+    }
+    if (gPBRootVC && gPBRootVC.isViewLoaded) {
+        LTNRestoreTimeViewsInView(gPBRootVC.view);
     }
 
     PBUpdateState(@{
@@ -1964,9 +1775,6 @@ static void PBH_DisplayLayoutSubviews(id self, SEL _cmd) {
             if (now - sLastDispSync >= 0.10) {
                 sLastDispSync = now;
                 PBApplyFontModeVisuals();
-            } else if (gPBSelectedFontIdx == 0) {
-                // 原生 layoutSubviews 可能重置 native time opacity，立即压制
-                PBSetNativeTimeSuppressed((UIView *)self, YES);
             }
         }
     } @catch (__unused NSException *e) {}
@@ -1976,14 +1784,17 @@ static IMP sPBTimeUpdateStr = NULL;
 static IMP sPBTimeSetAlpha = NULL;
 static void PBH_TimeUpdateString(id self, SEL _cmd) {
     if (sPBTimeUpdateStr) ((void (*)(id, SEL))sPBTimeUpdateStr)(self, _cmd);
-    if (gPBSessionActive && gPBSelectedFontIdx == 0 && gPBLabelHost && [self isDescendantOfView:gPBLabelHost]) {
-        [(UIView *)self layer].opacity = 0.0f;
+    if (gPBSessionActive && gPBSelectedFontIdx == 0) {
+        LTNApplyToTimeView((UIView *)self);
+        LTNGlassSyncOnTimeView((UIView *)self);
     }
 }
 static void PBH_TimeSetAlpha(id self, SEL _cmd, CGFloat alpha) {
     if (sPBTimeSetAlpha) ((void (*)(id, SEL, CGFloat))sPBTimeSetAlpha)(self, _cmd, alpha);
-    if (gPBSessionActive && gPBSelectedFontIdx == 0 && gPBLabelHost && [self isDescendantOfView:gPBLabelHost]) {
-        [(UIView *)self layer].opacity = 0.0f;
+    // 不再压制原生时间透明度：原生 label 自身绘制 axs66 拉长字
+    if (gPBSessionActive && gPBSelectedFontIdx == 0) {
+        UIView *tv = (UIView *)self;
+        if (tv.layer.opacity < 0.99) tv.layer.opacity = 1.0f;
     }
 }
 
@@ -2115,6 +1926,10 @@ static void PBOnExternalPrefsChanged(CFNotificationCenterRef center, void *obser
         }
         NSInteger gi = (NSInteger)PBNum(prefs, @"GradientPreset", gPBGradientPreset);
         if (gi != gPBGradientPreset) gPBGradientPreset = gi;
+        static BOOL sPBGlassDragInProgress = NO; (void)sPBGlassDragInProgress;
+        CGFloat pgs = MAX(0.0, MIN(100.0, PBNum(prefs, @"GlassStrength", gPBGlassStrength)));
+        if (fabs(pgs - gPBGlassStrength) > 0.5) gPBGlassStrength = pgs;
+        gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", gPBGlassEnabled ? 1.0 : 0.0) > 0.5);
         NSInteger fi = (NSInteger)PBNum(prefs, @"NativeTimeFontIdx", gPBSelectedFontIdx);
         if (fi != gPBSelectedFontIdx) { gPBSelectedFontIdx = fi; PBApplyFontModeVisuals(); }
         gPBColor = PBColorFromHex(prefs[@"BTColorHex"] ?: @"FFFFFF", 1.0);
@@ -2147,6 +1962,7 @@ static void PBPollTick(void) {
         }
         if (!gPBDragging) {
             PBApplyFontModeVisuals();
+            PBApplyPBTime2FontAndLayout();
             // 第 2+ 字体模式下保持原生时间框与原生时间不被之前拉伸残留
         }
     } @catch (__unused NSException *e) {}
@@ -2185,8 +2001,25 @@ static void PBInstallHooks(void) {
         PBHook(cpCls, @selector(viewDidLayoutSubviews), (IMP)PBH_ColorPickerDidLayout, &sPBColorPickerDidLayout);
     }
 
-    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d",
-          rootCls != nil, dispCls != nil, tvCls != nil, pdcCls != nil, cpCls != nil]);
+    // 192：原生色滑杆原位接管所需的全局安全 hook（只拦截标记 slider）
+    PBHook([UISlider class], @selector(setValue:), (IMP)PBH_UISliderSetValue, &sPBOrigUISliderSetValue);
+    PBHook([UISlider class], NSSelectorFromString(@"setValue:animated:"), (IMP)PBH_UISliderSetValueAnimated, &sPBOrigUISliderSetValueAnim);
+    PBHook([UIControl class], @selector(sendActionsForControlEvents:), (IMP)PBH_UIControlSendActions, &sPBOrigControlSendActions);
+
+    // 共享原生字体拉长 + 原生 label 玻璃模块
+    LTNSetProviders((LTNProviderBlocks){
+        .enabled = ^BOOL(void) { return gPBSessionActive && gPBSelectedFontIdx == 0; },
+        .hght = ^CGFloat(void) { return gPBHght; },
+        .wdth = ^CGFloat(void) { return gPBWidthAxis > 0 ? gPBWidthAxis : 100.0; },
+        .wght = ^CGFloat(void) { return gPBWeight > 0 ? gPBWeight : 400.0; },
+        .glassEnabled = ^BOOL(void) { return gPBGlassEnabled && gPBSelectedFontIdx == 0; },
+        .glassStrength = ^CGFloat(void) { return gPBGlassStrength / 100.0; }
+    }, ^(NSString *msg) { PBLog(msg); });
+    LTNInstallHooks();
+
+    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard v192 hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d sliderSetV=%d sliderAnimV=%d ctrlSend=%d",
+          rootCls != nil, dispCls != nil, tvCls != nil, pdcCls != nil, cpCls != nil,
+          sPBOrigUISliderSetValue != NULL, sPBOrigUISliderSetValueAnim != NULL, sPBOrigControlSendActions != NULL]);
 }
 
 __attribute__((constructor))
@@ -2207,7 +2040,7 @@ static void LockTimePBConstructor(void) {
             Dl_info info;
             NSString *selfPath = @"(unknown)";
             if (dladdr((void *)&LockTimePBConstructor, &info) && info.dli_fname) selfPath = [NSString stringWithUTF8String:info.dli_fname];
-            NSString *mark = [NSString stringWithFormat:@"time=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            NSString *mark = [NSString stringWithFormat:@"version=v192\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
                               [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
             [mark writeToFile:@"/var/mobile/LockTimePB.ctor" atomically:YES encoding:NSUTF8StringEncoding error:nil];
             chmod("/var/mobile/LockTimePB.ctor", 0666);
@@ -2222,7 +2055,7 @@ static void LockTimePBConstructor(void) {
             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), (uint64_t)(0.25 * NSEC_PER_SEC), (uint64_t)(0.05 * NSEC_PER_SEC));
             dispatch_source_set_event_handler(timer, ^{ PBPollTick(); });
             dispatch_resume(timer);
-            PBLog(@"LockTimePB 已加载并启动定时巡检（v191 PosterBoard 原生编辑联动）");
+            PBLog(@"LockTimePB 已加载并启动定时巡检（v192 原生字体拉长+原生色滑杆玻璃强度+把手）");
         });
     }
 }
