@@ -581,16 +581,33 @@ static CGFloat BTMaxGlyphHeight(CGFloat size) {
 //  做法：每次渲染把 baseline 锚定到固定的“字形顶”（btTopInBounds + 实测字形顶相对 baseline），
 //  于是任意 HGHT 下字形视觉顶部都钉在同一 y，只有底部随 HGHT 收放；水平按 CTLine 宽度居中，
 //  wdth 变化时以顶部中点为中心向左右对称扩散。
+// 191：彩虹圆点渐变预设颜色（-1 纯色，0 彩虹，1 粉紫晚霞，2 极光青蓝，3 落日金橙）
+static NSArray<UIColor *> *LTGradientColorsForPreset(NSInteger preset) {
+    switch (preset) {
+        case 0: return @[
+            parseHexColor(@"FF375F", @{}, @"BT"), parseHexColor(@"FF9F0A", @{}, @"BT"),
+            parseHexColor(@"FFD60A", @{}, @"BT"), parseHexColor(@"32D74B", @{}, @"BT"),
+            parseHexColor(@"32ADE6", @{}, @"BT"), parseHexColor(@"5E5CE6", @{}, @"BT"),
+            parseHexColor(@"BF5AF2", @{}, @"BT")
+        ];
+        case 1: return @[parseHexColor(@"FF9A9E", @{}, @"BT"), parseHexColor(@"F6A6FF", @{}, @"BT"), parseHexColor(@"B490CA", @{}, @"BT"), parseHexColor(@"6A5AF9", @{}, @"BT")];
+        case 2: return @[parseHexColor(@"43CEA2", @{}, @"BT"), parseHexColor(@"4FACFE", @{}, @"BT"), parseHexColor(@"2563EB", @{}, @"BT"), parseHexColor(@"7C3AED", @{}, @"BT")];
+        default: return @[parseHexColor(@"FFD200", @{}, @"BT"), parseHexColor(@"F7971E", @{}, @"BT"), parseHexColor(@"FF5858", @{}, @"BT"), parseHexColor(@"D6336C", @{}, @"BT")];
+    }
+}
+
 @interface BTTimeLabel : UILabel
 @property (nonatomic, copy) NSString *btText;
 @property (nonatomic, strong) UIFont *btFont;
 @property (nonatomic, strong) UIColor *btColor;
 @property (nonatomic, assign) CGFloat btTopInBounds;   // 字形视觉顶相对 bounds 顶的固定偏移
 @property (nonatomic, assign) CGFloat btTopRelBaseline; // 当前字体字形顶相对 baseline（CT 坐标，正）
+@property (nonatomic, assign) NSInteger btGradientPreset; // 191：-1 纯色，>=0 渐变预设
 @end
 @implementation BTTimeLabel
 @synthesize btText = _btText, btFont = _btFont, btColor = _btColor,
             btTopInBounds = _btTopInBounds, btTopRelBaseline = _btTopRelBaseline;
+@synthesize btGradientPreset = _btGradientPreset;
 - (void)setBtText:(NSString *)btText {
     _btText = [btText copy];
     [self setNeedsDisplay];
@@ -636,6 +653,69 @@ static CGFloat BTMaxGlyphHeight(CGFloat size) {
     }
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
+
+    // 191：渐变预设（彩虹圆点）——CTLine 取字形路径并集裁剪后绘制渐变，不依赖图案色平铺
+    if (self.btGradientPreset >= 0) {
+        NSDictionary *gAttrs = @{ (id)kCTFontAttributeName: self.btFont };
+        NSAttributedString *gAs = [[NSAttributedString alloc] initWithString:self.btText attributes:gAttrs];
+        CTLineRef gLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)gAs);
+        if (!gLine) return;
+        CGFloat gLineW = (CGFloat)CTLineGetTypographicBounds(gLine, NULL, NULL, NULL);
+        CGFloat gOriginX = (rect.size.width - gLineW) * 0.5;
+        CGFloat topRel0 = self.btTopRelBaseline > 0.0 ? self.btTopRelBaseline : self.btFont.ascender;
+        CGFloat baselineViewY = self.btTopInBounds + topRel0;
+        CGMutablePathRef uPath = CGPathCreateMutable();
+        NSArray *runs = (__bridge_transfer NSArray *)CTLineGetGlyphRuns(gLine);
+        for (id runObj in runs) {
+            CTRunRef run = (__bridge CTRunRef)runObj;
+            CFIndex cnt = CTRunGetGlyphCount(run);
+            if (cnt <= 0) continue;
+            CGPoint *pos = (CGPoint *)calloc((size_t)cnt, sizeof(CGPoint));
+            CGGlyph *gls = (CGGlyph *)calloc((size_t)cnt, sizeof(CGGlyph));
+            CFRange rrange = CFRangeMake(0, cnt);
+            if (!(CTRunGetStatus(run) & kCTRunStatusRightToLeft)) CTRunGetPositions(run, rrange, pos);
+            CTRunGetGlyphs(run, rrange, gls);
+            CFDictionaryRef rAttrs = CTRunGetAttributes(run);
+            CTFontRef rFont = CFDictionaryGetValue(rAttrs, kCTFontAttributeName);
+            if (!rFont) rFont = (__bridge CTFontRef)self.btFont;
+            for (CFIndex i = 0; i < cnt; i++) {
+                CGPathRef gp = CTFontCreatePathForGlyph(rFont, gls[i], NULL);
+                if (!gp) continue;
+                CGAffineTransform tr = CGAffineTransformMake(1.0, 0.0, 0.0, -1.0, gOriginX + (CGFloat)pos[i].x, baselineViewY - (CGFloat)pos[i].y);
+                CGPathAddPath(uPath, &tr, gp);
+                CGPathRelease(gp);
+            }
+            free(pos);
+            free(gls);
+        }
+        CFRelease(gLine);
+        if (!CGPathIsEmpty(uPath)) {
+            CGContextSaveGState(ctx);
+            CGContextAddPath(ctx, uPath);
+            CGContextClip(ctx);
+            NSArray<UIColor *> *cols = LTGradientColorsForPreset(self.btGradientPreset);
+            NSMutableArray *cgCols = [NSMutableArray array];
+            for (UIColor *c in cols) if (c) [cgCols addObject:(id)c.CGColor];
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGGradientRef grad = CGGradientCreateWithColors(space, (__bridge CFArrayRef)cgCols, NULL);
+            if (grad) {
+                CGPoint sp, ep;
+                if (self.btGradientPreset == 0) {
+                    sp = CGPointMake(gOriginX, baselineViewY - topRel0 * 0.5);
+                    ep = CGPointMake(gOriginX + gLineW, sp.y);
+                } else {
+                    sp = CGPointMake(0.0, 0.0);
+                    ep = CGPointMake(rect.size.width, rect.size.height);
+                }
+                CGContextDrawLinearGradient(ctx, grad, sp, ep, 0);
+                CGGradientRelease(grad);
+            }
+            CGColorSpaceRelease(space);
+            CGContextRestoreGState(ctx);
+        }
+        CGPathRelease(uPath);
+        return;
+    }
 
     // UIKit 坐标（左上原点）转 CoreText 坐标（左下原点）
     CGContextSaveGState(ctx);
@@ -778,6 +858,9 @@ static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s
 static BOOL      gLTGlassEnabled = NO;
 static CGFloat   gLTGlassStrength = 0.65;   // 0~1，面板映射到模糊、染色和高光
 static BOOL      gLTNativeFont2PlusMode = NO; // 190：选中第 2+ 字体时切回原生时间字体（隐藏自绘时间2与把手）
+static NSInteger gLTGradientPreset = -1;      // 191：渐变预设（-1 纯色，0~3 渐变；由 PosterBoard 彩虹圆点写入）
+static BOOL      gLTPBStretchBottom = NO;     // 191：PosterBoard 通知“拉长瞬间/拉长中”，小组件立即移到底部固定位
+static BOOL      gLTPBSessionDriven = NO;     // 191：当前原生编辑会话由 PosterBoard 心跳/状态文件驱动
 
 static UIImage *LTGlyphMaskImageForLabel(UILabel *label);
 
@@ -2300,6 +2383,34 @@ static void applyWidgetOffset(UIView *v) {
         if (![cached isKindOfClass:[NSValue class]]) return;
         orig = cached.CGRectValue;
     }
+    // 191：原生编辑会话内，拉长瞬间小组件立即（无缓动跟随）移到底部固定位；缩短/未拉长时立即回原生位。
+    if (gTimeActive == 2 && !gLTNativeFont2PlusMode) {
+        if (gLTPBStretchBottom) {
+            CGFloat targetWinY = [UIScreen mainScreen].bounds.size.height - 193.0; // 693 屏约 500pt（顶），避开最大拉长区与底部圆钮
+            CGPoint localPt = [v.superview convertPoint:CGPointMake(0.0, targetWinY) fromView:nil];
+            CGRect nf = v.frame;
+            nf.origin.y = localPt.y;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            v.frame = nf;
+            [CATransaction commit];
+            static NSTimeInterval sLastBottomLog = 0.0;
+            NSTimeInterval nowB = [[NSDate date] timeIntervalSince1970];
+            if (nowB - sLastBottomLog > 2.0) {
+                sLastBottomLog = nowB;
+                writeLog([NSString stringWithFormat:@"[WIDGET] 拉长瞬移到底部固定位 newY=%.1f frame=%@", nf.origin.y, NSStringFromCGRect(v.frame)]);
+            }
+            return;
+        }
+        if (gLTNativeEditActive) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            restoreWidgetFrame(v);
+            [CATransaction commit];
+            return;
+        }
+    }
+
     CGFloat eff = LTWidgetEffectiveOffsetForOrig(v, orig);
     if (fabs(eff) < 0.05) { restoreWidgetFrame(v); return; }
     CGRect nf = v.frame;
@@ -2731,6 +2842,7 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
         CGFloat topRel = (measured > 0.0 && mx > 0.0) ? mx : gBTSize * 0.715;
         tl.btFont = vf;
         tl.btColor = gBTColor ?: [UIColor whiteColor];
+        tl.btGradientPreset = gLTGradientPreset;
         tl.btTopInBounds = gBTSize * 0.04;   // 字形顶距 label 顶的固定视觉内边距
         tl.btTopRelBaseline = topRel;
         if (tl.btText.length == 0) tl.btText = gHourLabel.text ?: @"";
@@ -6642,6 +6754,7 @@ static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *
             }
         }
         if (changed) {
+            gLTGradientPreset = readInt(loadPrefs(), @"GradientPreset", -1);
             LTReapplyBTVisualNow();
             LTRectOverlaySync(NO);
             static NSTimeInterval sLastLogAt = 0;
@@ -6656,6 +6769,7 @@ static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *
 }
 
 static void LTPersistNativeParams(NSString *reason) {
+    if (gLTPBSessionDriven) return; // 191：PB 会话由 PosterBoard 侧直接持久化，禁止用 SB 陈旧缓存覆盖
     @try {
         CGFloat h = gBTBaseAxis;
         if (h < 100.0) h = 100.0;
@@ -7117,6 +7231,11 @@ static void LTRectOverlayHide(void) {
 }
 
 static void LTRectOverlaySync(BOOL updateLevel) {
+    (void)updateLevel;
+    // 191：弯钩把手与原生框拉伸全部由 PosterBoard 侧 LockTimePB 负责；SpringBoard 不再绘制任何独立外框/把手 overlay。
+    LTRectOverlayHide();
+    return;
+#if 0
     if (!gLTNativeEditActive || !gHourLabel || gTimeActive != 2 || gLTNativeFont2PlusMode) {
         LTRectOverlayHide();
         return;
@@ -7176,6 +7295,7 @@ static void LTRectOverlaySync(BOOL updateLevel) {
         w.ltHandleView.hidden = NO;
         [CATransaction commit];
     } @catch (__unused NSException *e) {}
+#endif
 }
 
 // ===================== 190：第 1 个字体 = 自绘可拉长时间2；第 2+ 个字体 = 原生选中时间字体 =====================
@@ -7720,6 +7840,7 @@ static void LTInstallHookSafe(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
 }
 
 static void LTSyncGlassSliderAttachScan(void) {
+    if (gLTPBSessionDriven) return; // 191：PB 会话使用 PosterBoard 原生面板内嵌玻璃滑杆，SB 不挂浮层滑杆
     static NSTimeInterval sLastGlassScan = 0.0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - sLastGlassScan < 0.6) return;
@@ -7730,13 +7851,128 @@ static void LTSyncGlassSliderAttachScan(void) {
     } @catch (__unused NSException *e) {}
 }
 
+static void applyStyles(void);
+static void LTExitNativeEditSession(NSString *reason);
+
+// 191：同步 PosterBoard 写入的共享会话状态（/var/mobile/Library/LockTime.editstate.plist）。
+// 返回 YES 表示当前由 PosterBoard 原生编辑会话接管。
+static BOOL LTPBSyncFromPosterBoard(NSString *source) {
+    @try {
+        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/LockTime.editstate.plist"];
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        BOOL active = [st[@"active"] boolValue];
+        NSTimeInterval ping = st[@"ping"] ? [st[@"ping"] doubleValue] : 0.0;
+        BOOL fresh = active && ping > 0.0 && (now - ping < 2.5) && (now - ping > -30.0);
+
+        if (fresh) {
+            BOOL wasDriven = gLTPBSessionDriven;
+            gLTPBSessionDriven = YES;
+            gLTNativeEditActive = YES;
+            gLTNativeEditUntil = now + 3.0;
+            gLTLastEditorSeenAt = now;
+            gLTLastStyleSignalAt = now;
+            gShrinkEnabled = NO;
+            gShrinkAnimating = NO;
+            gAltWeightCur = 0.0;
+            BTShrinkStopLink();
+
+            if (!gLockVisible) gLockVisible = YES;
+            if (gContainer && gContainer.hidden) {
+                gContainer.hidden = NO;
+                [gContainer.superview bringSubviewToFront:gContainer];
+            }
+
+            NSInteger fontIdx = st[@"fontIdx"] ? [st[@"fontIdx"] integerValue] : readInt(loadPrefs(), @"NativeTimeFontIdx", 0);
+            BOOL twoPlus = (fontIdx > 0);
+            if (twoPlus != gLTNativeFont2PlusMode) {
+                gLTNativeFont2PlusMode = twoPlus;
+                writeLog([NSString stringWithFormat:@"[PB-SYNC] 字体模式同步 idx=%ld twoPlus=%d (%@)", (long)fontIdx, twoPlus, source ?: @""]);
+                applyStyles();
+            }
+
+            BOOL stretchBottom = ([st[@"stretchBottom"] boolValue] && !twoPlus && gTimeActive == 2);
+            BOOL pushChanged = (stretchBottom != gLTPBStretchBottom);
+            gLTPBStretchBottom = stretchBottom;
+
+            if (!twoPlus) {
+                NSDictionary *prefs = loadPrefs();
+                CGFloat h = st[@"hght"] ? [st[@"hght"] doubleValue] : readFloat(prefs, @"BTHeight", gBTBaseAxis);
+                BOOL needLayout = NO;
+                if (h >= 100.0 && h <= 500.0 && fabs(h - gBTBaseAxis) >= 0.25) {
+                    gBTBaseAxis = h;
+                    gShrinkAxis = h;
+                    gShrinkTargetAxis = h;
+                    gShrinkLastAppliedAxis = -1.0;
+                    needLayout = YES;
+                }
+                CGFloat gw = readFloat(prefs, @"BTWeight", gBTWeight);
+                if (gw >= 1.0 && gw <= 1000.0 && fabs(gw - gBTWeight) >= 0.5) { gBTWeight = gw; needLayout = YES; }
+                NSInteger gp = readInt(prefs, @"GradientPreset", -1);
+                if (gp != gLTGradientPreset) { gLTGradientPreset = gp; needLayout = YES; }
+                BOOL glassOn = (readInt(prefs, @"GlassEnabled", 0) == 1);
+                CGFloat glassS = readFloat(prefs, @"GlassStrength", 65.0);
+                if (glassS < 0.0) glassS = 0.0;
+                if (glassS > 100.0) glassS = 100.0;
+                if (glassOn != gLTGlassEnabled || fabs(glassS / 100.0 - gLTGlassStrength) >= 0.004) {
+                    gLTGlassEnabled = glassOn;
+                    gLTGlassStrength = glassS / 100.0;
+                    LTGlassSyncAll();
+                    needLayout = YES;
+                }
+                if (needLayout) {
+                    gHourLabel.hidden = NO;
+                    BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
+                }
+            }
+            LTEnforceNativeFontTimeMode();
+
+            static NSTimeInterval sLastPBWidgetMoveAt = 0.0;
+            if (pushChanged || (gLTPBStretchBottom && now - sLastPBWidgetMoveAt > 0.3)) {
+                sLastPBWidgetMoveAt = now;
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if (pushChanged) sweepWidgetViews();
+                reapplyTrackedWidgets();
+                [CATransaction commit];
+            }
+            if (!wasDriven) {
+                writeLog([NSString stringWithFormat:@"[PB-SYNC] SpringBoard 接入 PosterBoard 原生编辑会话 (%@) HGHT=%.0f fontIdx=%ld",
+                          source ?: @"", gBTBaseAxis, (long)fontIdx]);
+            }
+            return YES;
+        }
+
+        // PosterBoard 会话已结束或心跳超时
+        gLTPBStretchBottom = NO;
+        if (gLTPBSessionDriven) {
+            writeLog([NSString stringWithFormat:@"[PB-SYNC] PosterBoard 会话结束/心跳超时，退出 SB 联动 (%@)", source ?: @""]);
+            LTExitNativeEditSession(source ?: @"pb-session-inactive");
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            restoreAllWidgetFrames();
+            sweepWidgetViews();
+            [CATransaction commit];
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static void LTOnPBStateDarwin(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                              const void *object, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{ LTPBSyncFromPosterBoard(@"darwin-pbstate"); });
+}
+
 static void LTExitNativeEditSession(NSString *reason) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ LTExitNativeEditSession(reason); });
         return;
     }
-    if (!gLTNativeEditActive) return;
-    LTPersistNativeParams(reason);
+    if (!gLTNativeEditActive) { gLTPBSessionDriven = NO; gLTPBStretchBottom = NO; return; }
+    BOOL fromPB = gLTPBSessionDriven;
+    gLTPBSessionDriven = NO;
+    gLTPBStretchBottom = NO;
+    if (!fromPB) LTPersistNativeParams(reason);
     gLTNativeEditActive = NO;
     gLTNativeEditUntil = 0.0;
     gLTPanUntil = 0.0;
@@ -7791,6 +8027,14 @@ static void LTNativeEditTick(void) {
         @try {
             if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) {
                 if (gLTNativeEditActive) LTExitNativeEditSession(@"feature-or-mode-off");
+                return;
+            }
+            // 191：PosterBoard 会话活跃（心跳新鲜）时由 PB 状态全权驱动，跳过 SB 本地编辑器扫描/3.5s 超时退出/玻璃滑杆扫描。
+            if (LTPBSyncFromPosterBoard(@"tick")) return;
+            if (gLTNativeFont2PlusMode) {
+                // 已持久切到第 2+ 原生字体且不在 PB 编辑会话中：保持原生显示，不进入旧自绘编辑循环
+                if (gLTNativeEditActive) LTExitNativeEditSession(@"native-2plus-idle");
+                LTEnforceNativeFontTimeMode();
                 return;
             }
             BOOL editorVis = LTScanVisibleNativeEditor(YES);
@@ -8104,8 +8348,9 @@ static void applyStyles(void) {
     }
 
     NSDictionary *prefs = loadPrefs();
-    static BOOL s190FontModeBootLoaded = NO;
-    if (!s190FontModeBootLoaded) { s190FontModeBootLoaded = YES; gLTNativeFont2PlusMode = (readInt(prefs, @"NativeTimeFontIdx", 0) > 0); }
+    // 191：每次 applyStyles 都重读字体索引与渐变预设（Darwin 刷新、重进锁屏、respring 均保持一致）
+    gLTNativeFont2PlusMode = (readInt(prefs, @"NativeTimeFontIdx", 0) > 0);
+    gLTGradientPreset = readInt(prefs, @"GradientPreset", -1);
     BOOL masterOn = prefEnabled();
     if (!masterOn) {
         // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
@@ -8522,6 +8767,7 @@ static void prefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
             dumpAndHideNative();
             hideLockScreenExtras();
             sweepWidgetViews();
+            LTPBSyncFromPosterBoard(@"prefs-changed");
         } else {
             // 总开关关闭：停掉时间2回缩动画，恢复系统原生时间/日期/小组件/锁头/附加元素
             BTShrinkStopLink();
@@ -9483,6 +9729,10 @@ static int ltAcquireSingletonLock(void) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                          NULL, &prefsChanged,
                                          (__bridge CFStringRef)kPrefsChangedNotification,
+                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         NULL, &LTOnPBStateDarwin,
+                                         CFSTR("com.xiaoyu.locktime.pbstate"),
                                          NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
         // 候选锁屏通知（真机诊断后按实际可用名称裁剪）

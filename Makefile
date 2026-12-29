@@ -6,7 +6,7 @@ ARCHS = arm64 arm64e
 include LockTime_Build.mk
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = LockTime
+TWEAK_NAME = LockTime LockTimePB
 LockTime_FILES = $(wildcard Hooks/*.xm Sources/*.m)
 LockTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources \
                   -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -20,6 +20,17 @@ LockTime_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore
 #   - -undefined dynamic_lookup 让其余未定义符号在运行时由注入环境解析。
 LockTime_LOGOS_DEFAULT_GENERATOR = internal
 LockTime_LDFLAGS = -undefined dynamic_lookup
+
+# 191：PosterBoard 专用 dylib（原生锁屏编辑器与底部“字体与颜色”面板在 com.apple.PosterBoard 进程）。
+# 源码单独放 PosterBoard/ 目录，绝不被 LockTime_FILES 的 wildcard 编进 SpringBoard dylib。
+# 纯 Objective-C + class_addMethod / method_setImplementation，零 Substrate / libellekit 依赖。
+LockTimePB_FILES = PosterBoard/LockTimePB.m
+LockTimePB_CFLAGS = -fobjc-arc \
+                    -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+                    -Wno-unused-parameter -Wno-unused-value
+LockTimePB_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore
+LockTimePB_LOGOS_DEFAULT_GENERATOR = internal
+LockTimePB_LDFLAGS = -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 

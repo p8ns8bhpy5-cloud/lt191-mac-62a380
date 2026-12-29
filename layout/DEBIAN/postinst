@@ -33,6 +33,9 @@ if [ -n "$JBROOT" ]; then
     chmod 0755 "$DL/LockTime.dylib" 2>/dev/null || true
     chmod 0644 "$DL/LockTime.plist" 2>/dev/null || true
     chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
+    # 191：PosterBoard 专用 dylib（LockTimePB.plist 过滤 com.apple.PosterBoard）
+    chmod 0755 "$DL/LockTimePB.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/LockTimePB.plist" 2>/dev/null || true
 
     # 2) 复制到 TweakInject（NathanLR/ElleKit 实际扫描目录）。
     #    - 目录不存在则创建；
@@ -60,13 +63,14 @@ if [ -n "$JBROOT" ]; then
             for old in BigTime.dylib BigTime.plist; do
                 rm -f "$TI/$old" 2>/dev/null || true
             done
-            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf"; do
+            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf" "$DL/LockTimePB.dylib" "$DL/LockTimePB.plist"; do
                 [ -f "$f" ] || continue
                 cp -f "$f" "$TI/" 2>/dev/null || true
                 case "$(basename "$f")" in
-                    LockTime.dylib) chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true ;;
-                    *.plist)        chmod 0644 "$TI/LockTime.plist" 2>/dev/null || true ;;
-                    *.otf)          chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
+                    LockTime.dylib)   chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true ;;
+                    LockTimePB.dylib) chmod 0755 "$TI/LockTimePB.dylib" 2>/dev/null || true ;;
+                    *.plist)          chmod 0644 "$TI/$(basename "$f")" 2>/dev/null || true ;;
+                    *.otf)            chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
                 esac
             done
         fi
@@ -101,9 +105,13 @@ done
     echo "TI=$JBROOT/usr/lib/TweakInject"
     for p in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.dylib" \
              "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.plist" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTimePB.dylib" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTimePB.plist" \
              "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
              "$JBROOT/usr/lib/TweakInject/LockTime.dylib" \
              "$JBROOT/usr/lib/TweakInject/LockTime.plist" \
+             "$JBROOT/usr/lib/TweakInject/LockTimePB.dylib" \
+             "$JBROOT/usr/lib/TweakInject/LockTimePB.plist" \
              "$JBROOT/usr/lib/TweakInject/axs66.otf" \
              "$JBROOT/usr/lib/TweakInject/BigTime.dylib" \
              "$JBROOT/usr/lib/TweakInject/BigTime.plist" \
