@@ -1511,9 +1511,9 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
 
     UISlider *best = nil;
     CGFloat bestY = -1.0;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:vcView];
-    while (stack.count) {
-        UIView *v = stack.lastObject; [stack removeLastObject];
+    NSMutableArray<UIView *> *bfs = [NSMutableArray arrayWithObject:vcView];
+    while (bfs.count) {
+        UIView *v = bfs.lastObject; [bfs removeLastObject];
         if ([v isKindOfClass:[PBGlassSliderRow class]]) continue;
         if ([v isKindOfClass:[UISlider class]]) {
             UISlider *s = (UISlider *)v;
@@ -1524,7 +1524,7 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
             if (dotBottomWin > 0.0 && cy <= dotBottomWin + 2.0) continue;
             if (cy > bestY) { bestY = cy; best = s; }
         }
-        for (UIView *sub in v.subviews) [stack addObject:sub];
+        for (UIView *sub in v.subviews) [bfs addObject:sub];
     }
     return best;
 }
@@ -1883,7 +1883,7 @@ static void PBEditorBindButtons(UIViewController *vc) {
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             if ([v isKindOfClass:[UIButton class]]) {
-                NSString *t = [(UIButton *)v currentTitle] ?: [(UILabel *)v.titleLabel text] ?: @"";
+                NSString *t = [(UIButton *)v currentTitle] ?: [((UIButton *)v).titleLabel text] ?: @"";
                 if (!acceptBtn && ([t isEqualToString:@"完成"] || [t isEqualToString:@"Done"] || [t isEqualToString:@"OK"])) acceptBtn = v;
                 if (!cancelBtn && ([t isEqualToString:@"取消"] || [t isEqualToString:@"Cancel"])) cancelBtn = v;
             }
