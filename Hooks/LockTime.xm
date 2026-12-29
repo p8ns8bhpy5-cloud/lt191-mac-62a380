@@ -1359,7 +1359,7 @@ static void LTGlassSyncLabel(UILabel *label) {
         ((BTTimeLabel *)label).btFont.fontName : (label.font.fontName ?: @"");
     CGFloat fontSize = ([label isKindOfClass:[BTTimeLabel class]] && ((BTTimeLabel *)label).btFont) ?
         ((BTTimeLabel *)label).btFont.pointSize : (label.font.pointSize ?: 0);
-    NSString *sig = [NSString stringWithFormat:@"%@|%.1f,%.1f|%.2f,%.2f|%.2f,%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.3f|%ld",
+    NSString *sig = [NSString stringWithFormat:@"%@|%.1f,%.1f|%.2f,%.2f|%.2f,%.2f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%ld",
         text, label.bounds.size.width, label.bounds.size.height, topInset, topRel,
         ox, oy, gLTGlassRefraction, gLTGlassThickness, gLTGlassBezelPoints,
         gLTGlassBlurPoints, gLTGlassDispersion, gLTGlassSpecular, gLTGlassTintAlpha,
