@@ -777,6 +777,8 @@ static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s
 static BOOL      gLTGlassEnabled = NO;
 static CGFloat   gLTGlassStrength = 0.65;   // 0~1，面板映射到模糊、染色和高光
 
+static UIImage *LTGlyphMaskImageForLabel(UILabel *label);
+
 @interface LTGlyphMaskCache : NSObject
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, strong) UIFont *font;
@@ -1020,8 +1022,8 @@ static UIImage *LTGlyphMaskImageForLabel(UILabel *label) {
         CGContextScaleCTM(context, 1.0, -1.0);
 
         NSDictionary *attributes = @{
-            (id)kCTFontAttributeName: (__bridge id)btLabel.btFont,
-            (id)kCTForegroundColorAttributeName: (id)UIColor.whiteColor.CGColor
+            (id)kCTFontAttributeName: btLabel.btFont,
+            (id)kCTForegroundColorAttributeName: (__bridge id)UIColor.whiteColor.CGColor
         };
         NSAttributedString *drawn = [[NSAttributedString alloc]
             initWithString:btLabel.btText attributes:attributes];
@@ -1175,11 +1177,13 @@ static void LTGlassSyncLabel(UILabel *label) {
 static void LTGlassSyncAll(void) {
     LTGlassSyncLabel(gHourLabel);
     LTGlassSyncLabel(gMinuteLabel);
+    LTGlassSyncLabel(gColonLabel);
 }
 
 static void LTGlassRemoveAll(void) {
     LTGlassRemoveLabel(gHourLabel);
     LTGlassRemoveLabel(gMinuteLabel);
+    LTGlassRemoveLabel(gColonLabel);
 }
 
 static UIColor *LTGlassDisplayColor(UILabel *label) {
@@ -6320,6 +6324,7 @@ static void applyStyles(void) {
         BTShrinkStopLink();
         BTShrinkReset();
         LTAltReset();   // 175：清掉时间1 compact 残留，避免关闭后仍有 transform/日期滑动
+        LTGlassRemoveAll();
         if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
             ((BTTimeLabel *)gHourLabel).btText = nil;
             ((BTTimeLabel *)gHourLabel).btFont = nil;
