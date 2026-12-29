@@ -777,6 +777,7 @@ static NSTimeInterval gArtworkLastSnap = 0;   // 媒体结构快照节流（0.5s
 // 横排、缩放、平移和 alpha，不逐帧重建 mask，也不改动已验收的时间几何状态机。
 static BOOL      gLTGlassEnabled = NO;
 static CGFloat   gLTGlassStrength = 0.65;   // 0~1，面板映射到模糊、染色和高光
+static BOOL      gLTNativeFont2PlusMode = NO; // 190：选中第 2+ 字体时切回原生时间字体（隐藏自绘时间2与把手）
 
 static UIImage *LTGlyphMaskImageForLabel(UILabel *label);
 
@@ -1854,6 +1855,7 @@ static void refreshTexts(void) {
     }
 
     // 每分钟文本变化、拆分切换和配置刷新后重建数字字形 mask；静止时缓存命中不重绘。
+    if (gLTNativeFont2PlusMode && gHourLabel && !gHourLabel.hidden) gHourLabel.hidden = YES;
     LTGlassSyncAll();
 }
 
@@ -1898,7 +1900,7 @@ static void dumpAndHideNative(void) {
             CGPoint originInWindow = labWin ? [lab convertPoint:CGPointZero toView:labWin] : lab.frame.origin;
             BOOL inStatusBar = (originInWindow.y < 50);
             // 时间仅在时间1 开关开启时隐藏（关闭则保留原生时间，v78 修复）；日期 / 星期仅在日期星期总开关开启时隐藏
-            BOOL hitTime = !inStatusBar && gTimeActive != 0 && matchesTimeText(text);
+            BOOL hitTime = !inStatusBar && gTimeActive != 0 && !gLTNativeFont2PlusMode && matchesTimeText(text);
             BOOL hitDateWeek = !inStatusBar && gDateWeekEnabled &&
                                (matchesDateText(text) || matchesWeekText(text));
             BOOL hit = hitTime || hitDateWeek;
@@ -2244,6 +2246,47 @@ static void restoreWidgetFrame(UIView *v) {
 
 // 对单个小组件视图套用偏移：y = 系统原始 y + WidgetOffset（叠加，兼容旧行为）。
 // X / 宽 / 高始终跟随系统当前布局，避免与系统约束打架两帧来回抖动。
+static id LTFindNativeTimeView(void);
+
+// 190：当前正在显示的时间底部（窗口坐标 Y）：自绘时间2取实测字形墨迹底；原生字体模式取原生 timeView 底
+static CGFloat LTVisibleTimeBottomInWindow(void) {
+    if (gTimeActive != 2 || !prefEnabled()) return -1.0;
+    if (!gLTNativeFont2PlusMode) {
+        if (!gHourLabel || !gHourLabel.window) return -1.0;
+        CGFloat topInB = gBTSize * 0.04;
+        CGFloat inkH = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : 0.0;
+        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+            BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
+            if (tl.btTopInBounds > 0.0) topInB = tl.btTopInBounds;
+            if (inkH <= 0.0 && tl.btFont) inkH = BTMeasureGlyphHeight(tl.btFont);
+        }
+        if (inkH <= 0.0) inkH = gBTSize * 0.73;
+        CGPoint topInWin = [gHourLabel convertPoint:CGPointMake(0, topInB) toView:gHourLabel.window];
+        return topInWin.y + inkH;
+    }
+    id nv = LTFindNativeTimeView();
+    if ([nv isKindOfClass:[UIView class]] && ((UIView *)nv).window) {
+        UIView *tv = (UIView *)nv;
+        CGRect r = [tv convertRect:tv.bounds toView:tv.window];
+        if (r.size.height > 8.0) return CGRectGetMaxY(r);
+    }
+    return -1.0;
+}
+
+// 190：有效小组件偏移 = 手动 WidgetOffset 与“时间底部下方 10pt”所需下移量的较大者（时间拉长下移、缩短回原位、绝不重叠）
+static CGFloat LTWidgetEffectiveOffsetForOrig(UIView *v, CGRect orig) {
+    CGFloat eff = gWidgetOffset;
+    if (gTimeActive == 2) {
+        CGFloat bottomWin = LTVisibleTimeBottomInWindow();
+        if (bottomWin > 0.0 && v.superview && v.window) {
+            CGPoint origTopP = [v.superview convertPoint:CGPointMake(0, orig.origin.y) toView:v.window];
+            CGFloat pushDown = (bottomWin + 14.0) - origTopP.y;
+            if (pushDown > eff) eff = pushDown;
+        }
+    }
+    return eff;
+}
+
 static void applyWidgetOffset(UIView *v) {
     if (!prefEnabled()) { restoreWidgetFrame(v); return; }
     if (!isWidgetContainerClass(v)) return;
@@ -2251,16 +2294,16 @@ static void applyWidgetOffset(UIView *v) {
     if (!gTrackedWidgets) gTrackedWidgets = [NSHashTable weakObjectsHashTable];
     [gTrackedWidgets addObject:v];
 
-    if (gWidgetOffset == 0) { restoreWidgetFrame(v); return; }
-
     CGRect orig = widgetOriginalFrame(v);
     if (orig.size.width < 1 || orig.size.height < 1) {
         NSValue *cached = objc_getAssociatedObject(v, kWidgetOriginalFrameKey);
         if (![cached isKindOfClass:[NSValue class]]) return;
         orig = cached.CGRectValue;
     }
+    CGFloat eff = LTWidgetEffectiveOffsetForOrig(v, orig);
+    if (fabs(eff) < 0.05) { restoreWidgetFrame(v); return; }
     CGRect nf = v.frame;
-    nf.origin.y = orig.origin.y + gWidgetOffset;
+    nf.origin.y = orig.origin.y + eff;
     if (!CGRectEqualToRect(v.frame, nf)) v.frame = nf;
 
     if (gWidgetDiagCount < 10) {
@@ -6583,7 +6626,7 @@ static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *
             w = LTExtractWghtFromUIFont(f);
         }
         if (w <= 0.0 && cfg) w = LTWeightFromConfig(cfg);
-        if (w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
+        if (!gLTNativeFont2PlusMode && w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
             gBTWeight = w;
             gLTNativeWeightOverride = w;
             changed = YES;
@@ -6632,16 +6675,33 @@ static void LTPersistNativeParams(NSString *reason) {
     } @catch (__unused NSException *e) {}
 }
 
-// ===================== 189：外框 reticle + 圆弧把手 handle（穿透 overlay window） =====================
+// ===================== 190：原生时间圆角框拉伸（只留右下角把手、绝不画独立外框） =====================
 @class LTRectPassThroughWindow;
 static LTRectPassThroughWindow *gLTOverlayWindow = nil;
+
+static void LTStretchNativeTimeBoxes(void);
+static void LTRestoreNativeTimeBoxes(void);
+static void LTEnforceNativeFontTimeMode(void);
+static void LTSetSelectedFontIndex(NSInteger idx, NSString *why);
+
+static void *kLTBoxOrigFrameKey = &kLTBoxOrigFrameKey;
+static void *kLTSublayerOrigMetaKey = &kLTSublayerOrigMetaKey;   // @[origFrameValue, [UIBezierPath ...]]
+static void *kLTGlassPanelKey = &kLTGlassPanelKey;
+static void *kLTGlassHeightNotifiedKey = &kLTGlassHeightNotifiedKey;
+static void *kLTFontCardTapGRKey = &kLTFontCardTapGRKey;
+
+static NSHashTable<UIView *> *gLTTimeBoxViews = nil;
+static __weak UIView *gLTTimeBoxPrimary = nil;
+static NSTimeInterval gLTTimeBoxLastScanAt = 0.0;
+static BOOL gLTTimeBoxDiagLogged = NO;
+
+static BOOL LTRectEnsureOverlay(void);
 
 @interface LTRectPanTarget : NSObject <UIGestureRecognizerDelegate>
 - (void)handlePan:(UIPanGestureRecognizer *)gr;
 @end
 
 @interface LTRectPassThroughWindow : UIWindow
-@property (nonatomic, strong) CAShapeLayer *ltReticleLayer;
 @property (nonatomic, strong) UIView *ltHandleView;
 @property (nonatomic, strong) CAShapeLayer *ltHandleArcLayer;
 @property (nonatomic, strong) UIPanGestureRecognizer *ltPan;
@@ -6651,12 +6711,12 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
 @implementation LTRectPassThroughWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.01) return nil;
-    if (!gLTNativeEditActive) return nil;
+    if (!gLTNativeEditActive || gLTNativeFont2PlusMode) return nil;
     @try {
         UIView *hv = self.ltHandleView;
         if (!hv || hv.hidden || !hv.superview) return nil;
         CGRect hr = [hv.superview convertRect:hv.frame toView:self];
-        hr = CGRectInset(hr, -22.0, -22.0);   // 把手可视外扩 22pt（76x76pt 易抓取区域），其余位置完全穿透给原生面板
+        hr = CGRectInset(hr, -22.0, -22.0);   // 仅把手区域拦截（外扩 22pt 易抓取），其余全部穿透给原生面板与原生框
         if (!CGRectContainsPoint(hr, point)) return nil;
         UIView *r = [super hitTest:point withEvent:event];
         return r ? r : hv;
@@ -6664,14 +6724,239 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
 }
 @end
 
+// 计算当前自绘时间字形墨迹顶与底的窗口坐标 Y（供原生框高度与小组件跟随共用）
+static CGFloat LTGlyphBottomInWindowFor(UIWindow *win) {
+    if (!gHourLabel || !gHourLabel.window) return -1.0;
+    CGFloat topInB = gBTSize * 0.04;
+    CGFloat inkH = gBTLastGlyphH > 0.0 ? gBTLastGlyphH : 0.0;
+    if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+        BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
+        if (tl.btTopInBounds > 0.0) topInB = tl.btTopInBounds;
+        if (inkH <= 0.0 && tl.btFont) inkH = BTMeasureGlyphHeight(tl.btFont);
+    }
+    if (inkH <= 0.0) inkH = gBTSize * 0.73;
+    CGPoint botP = [gHourLabel convertPoint:CGPointMake(0, topInB + inkH) toView:win];
+    return botP.y;
+}
+
+// 判断视图子树（排除插件 gContainer 与原生 timeView 子树）是否含非空文字标签（排除日期框/小组件框）
+static BOOL LTViewHasOwnLabelText(UIView *root, UIView *timeView) {
+    if (root == gContainer || (timeView && root == timeView)) return NO;
+    if ([root isKindOfClass:[UILabel class]]) {
+        NSString *t = [(UILabel *)root text];
+        if (t.length > 0 && ![t isEqualToString:@" "]) return YES;
+    }
+    for (UIView *sub in root.subviews) {
+        if (LTViewHasOwnLabelText(sub, timeView)) return YES;
+    }
+    return NO;
+}
+
+static void LTCollectNativeTimeBoxViewsForce(void) {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    gLTTimeBoxLastScanAt = now;
+    if (!gLTTimeBoxViews) gLTTimeBoxViews = [NSHashTable weakObjectsHashTable];
+    [gLTTimeBoxViews removeAllObjects];
+    gLTTimeBoxPrimary = nil;
+
+    id tvObj = LTFindNativeTimeView();
+    UIView *tv = [tvObj isKindOfClass:[UIView class]] ? (UIView *)tvObj : nil;
+
+    NSMutableArray<UIView *> *cands = [NSMutableArray array];
+    NSMutableArray<NSString *> *nearList = [NSMutableArray array];
+    for (UIWindow *win in LTVisibleSceneWindows()) {
+        if (!win || win.hidden || win == gLTOverlayWindow) continue;
+        NSString *wcn = NSStringFromClass([win class]);
+        if ([wcn containsString:@"Keyboard"] || [wcn containsString:@"UIRemoteKeyboard"]) continue;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (v != win && (v == gContainer || v == gLTOverlayWindow || [v isDescendantOfView:gContainer])) continue;
+            if (tv && (v == tv || [v isDescendantOfView:tv])) continue;
+            if (v.window && v.alpha > 0.05 && !v.isHidden && v.superview) {
+                CGRect r = [v convertRect:v.bounds toView:nil];
+                if (!isnan(r.origin.x) && !isnan(r.origin.y) && r.size.width > 1.0 && r.size.height > 1.0) {
+                    BOOL wOK = (r.size.width >= 262.0 && r.size.width <= 312.0);
+                    BOOL xOK = (r.origin.x >= 6.0 && r.origin.x <= 34.0);
+                    BOOL yOK = (r.origin.y >= 92.0 && r.origin.y <= 122.0);
+                    BOOL hOK = (r.size.height >= 48.0 && r.size.height <= 112.0);
+                    if (wOK && r.size.height >= 36.0 && r.size.height <= 240.0 && r.origin.y >= 60.0 && r.origin.y <= 300.0 &&
+                        nearList.count < 14 && [v isKindOfClass:[UIView class]]) {
+                        if (v.layer.cornerRadius > 4.0 || v.layer.borderWidth > 0.0 || [v.subviews count] <= 3) {
+                            NSString *ncn = NSStringFromClass([v class]);
+                            if ([ncn rangeOfString:@"Label"].location == NSNotFound && [ncn rangeOfString:@"ImageView"].location == NSNotFound) {
+                                [nearList addObject:[NSString stringWithFormat:@"%@:%@", ncn, NSStringFromCGRect(r)]];
+                            }
+                        }
+                    }
+                    if (wOK && xOK && yOK && hOK && ![v isKindOfClass:[UILabel class]] && ![v isKindOfClass:[UIStackView class]]) {
+                        if (!LTViewHasOwnLabelText(v, tv)) {
+                            [cands addObject:v];
+                        }
+                    }
+                }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+
+    UIView *best = nil;
+    CGFloat bestScore = -1e9;
+    for (UIView *v in cands) {
+        CGRect r = [v convertRect:v.bounds toView:nil];
+        CGFloat sc = 0.0;
+        if (v.layer.borderWidth > 0.0) sc += 20.0;
+        if (v.layer.cornerRadius > 4.0) sc += 10.0;
+        for (CALayer *sl in v.layer.sublayers) {
+            if ([sl isKindOfClass:[CAShapeLayer class]]) {
+                CAShapeLayer *sh = (CAShapeLayer *)sl;
+                if (sh.strokeColor && CGColorGetAlpha(sh.strokeColor) > 0.05 && CGColorGetNumberOfComponents(sh.strokeColor) > 0) {
+                    if (!CGColorEqualToColor(sh.strokeColor, UIColor.clearColor.CGColor)) sc += 15.0;
+                }
+            }
+        }
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"Reticle"] || [cn containsString:@"reticle"] || [cn containsString:@"Outline"] || [cn containsString:@"Border"]) sc += 25.0;
+        if (tv && v == tv.superview) sc += 4.0;
+        sc -= fabs(r.origin.y - 101.0) * 0.5;
+        if (sc > bestScore) { bestScore = sc; best = v; }
+    }
+
+    if (best) {
+        gLTTimeBoxPrimary = best;
+        CGRect br = [best convertRect:best.bounds toView:nil];
+        [gLTTimeBoxViews addObject:best];
+        // 同原始矩形附近的边框伴随视图（若外框与描边分属两个兄弟视图）一起拉伸
+        for (UIView *v in cands) {
+            if (v == best) continue;
+            CGRect r = [v convertRect:v.bounds toView:nil];
+            if (fabs(r.origin.x - br.origin.x) < 4.0 && fabs(r.origin.y - br.origin.y) < 4.0 && fabs(r.size.width - br.size.width) < 6.0) {
+                [gLTTimeBoxViews addObject:v];
+            }
+        }
+    }
+
+    if (!gLTTimeBoxDiagLogged) {
+        gLTTimeBoxDiagLogged = YES;
+        NSString *pInfo = @"nil";
+        if (gLTTimeBoxPrimary) {
+            UIView *bv = gLTTimeBoxPrimary;
+            NSMutableString *slInfo = [NSMutableString string];
+            for (CALayer *sl in bv.layer.sublayers) {
+                [slInfo appendFormat:@"%@(%.0fx%.0f@%0.0f,%0.0f)%s ", NSStringFromClass([sl class]), sl.frame.size.width, sl.frame.size.height, sl.frame.origin.x, sl.frame.origin.y, [sl isKindOfClass:[CAShapeLayer class]] ? "shape" : ""];
+            }
+            pInfo = [NSString stringWithFormat:@"%@ frame=%@ screenR=%@ borderW=%.1f radius=%.1f cands=%lu sl=[%@]",
+                     NSStringFromClass([bv class]), NSStringFromCGRect(bv.frame), NSStringFromCGRect([bv convertRect:bv.bounds toView:nil]),
+                     bv.layer.borderWidth, bv.layer.cornerRadius, (unsigned long)gLTTimeBoxViews.count, slInfo];
+        }
+        writeLog([NSString stringWithFormat:@"[NATIVE-BOX] 原生时间框识别: best=%@ | 候选附近视图=%@", pInfo, [nearList componentsJoinedByString:@", "]]);
+    }
+}
+
+static void LTStretchNativeTimeBoxes(void) {
+    if (gLTNativeFont2PlusMode || gTimeActive != 2 || !prefEnabled()) {
+        LTRestoreNativeTimeBoxes();
+        return;
+    }
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!gLTTimeBoxPrimary || !gLTTimeBoxPrimary.window || !gLTTimeBoxPrimary.superview) {
+        if (now - gLTTimeBoxLastScanAt > 0.25) {
+            LTCollectNativeTimeBoxViewsForce();
+        } else {
+            return;
+        }
+    }
+    UIView *primary = gLTTimeBoxPrimary;
+    if (!primary || !primary.superview || !primary.window) return;
+    UIWindow *win = primary.window;
+    CGFloat glyphBotY = LTGlyphBottomInWindowFor(win);
+    if (glyphBotY < 60.0 || glyphBotY > win.bounds.size.height) return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *bv in [gLTTimeBoxViews allObjects]) {
+        if (!bv || !bv.superview || !bv.window) continue;
+        NSValue *origVal = objc_getAssociatedObject(bv, kLTBoxOrigFrameKey);
+        if (!origVal) {
+            CGRect cur = bv.frame;
+            objc_setAssociatedObject(bv, kLTBoxOrigFrameKey, [NSValue valueWithCGRect:cur], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            origVal = objc_getAssociatedObject(bv, kLTBoxOrigFrameKey);
+        }
+        CGRect orig = origVal.CGRectValue;
+        if (orig.size.width < 10.0) continue;
+        CGPoint botInSuper = [bv.superview convertPoint:CGPointMake(0, glyphBotY) fromView:win];
+        CGFloat targetH = botInSuper.y - orig.origin.y + 7.0;   // 字形墨迹底下方 7pt 内边距，原生框顶部固定不动
+        if (targetH < 52.0) targetH = 52.0;
+        if (targetH > 430.0) targetH = 430.0;
+
+        // 对子层 CAShapeLayer 边框（覆盖整框的描边路径）同步重算圆角矩形路径，缓存原 frame/path 以便恢复
+        for (CALayer *sl in bv.layer.sublayers) {
+            if (![sl isKindOfClass:[CAShapeLayer class]]) continue;
+            CAShapeLayer *sh = (CAShapeLayer *)sl;
+            if (!sh.path) continue;
+            CGRect bb = CGPathGetBoundingBox(sh.path);
+            if (bb.size.width < orig.size.width * 0.80) continue;   // 只改整框轮廓线，不动内部小图形
+            NSArray *meta = objc_getAssociatedObject(sh, kLTSublayerOrigMetaKey);
+            if (!meta) {
+                UIBezierPath *origP = [UIBezierPath bezierPathWithCGPath:sh.path];
+                meta = @[[NSValue valueWithCGRect:sh.frame], origP];
+                objc_setAssociatedObject(sh, kLTSublayerOrigMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            CGRect slOrigF = [(NSValue *)meta[0] CGRectValue];
+            CGFloat inL = MAX(0.0, MIN(bb.origin.x, 20.0));
+            CGFloat inT = MAX(0.0, MIN(bb.origin.y, 20.0));
+            CGFloat inR = MAX(0.0, MIN(slOrigF.size.width - CGRectGetMaxX(bb), 20.0));
+            CGFloat inB = MAX(0.0, MIN(slOrigF.size.height - CGRectGetMaxY(bb), 20.0));
+            CGRect nfSl = sh.frame;
+            if (fabs(nfSl.origin.x - slOrigF.origin.x) < 2.0 && fabs(nfSl.origin.y - slOrigF.origin.y) < 2.0) {
+                nfSl.size.width = bv.bounds.size.width;
+                nfSl.size.height = bv.bounds.size.height;
+                sh.frame = nfSl;
+            }
+            CGRect pathRect = CGRectMake(inL, inT, MAX(20.0, nfSl.size.width - inL - inR), MAX(30.0, nfSl.size.height - inT - inB));
+            CGFloat rad = MIN(20.0, pathRect.size.height * 0.34);
+            sh.path = [UIBezierPath bezierPathWithRoundedRect:pathRect cornerRadius:rad].CGPath;
+        }
+
+        CGRect nf = bv.frame;
+        nf.origin.x = orig.origin.x;
+        nf.origin.y = orig.origin.y;
+        nf.size.width = orig.size.width;
+        nf.size.height = targetH;
+        if (!CGRectEqualToRect(bv.frame, nf)) bv.frame = nf;
+    }
+    [CATransaction commit];
+}
+
+static void LTRestoreNativeTimeBoxes(void) {
+    for (UIView *bv in [gLTTimeBoxViews allObjects]) {
+        if (!bv) continue;
+        NSValue *origVal = objc_getAssociatedObject(bv, kLTBoxOrigFrameKey);
+        if (origVal) {
+            CGRect orig = origVal.CGRectValue;
+            if (!CGRectEqualToRect(bv.frame, orig)) bv.frame = orig;
+        }
+        for (CALayer *sl in bv.layer.sublayers) {
+            if (![sl isKindOfClass:[CAShapeLayer class]]) continue;
+            NSArray *meta = objc_getAssociatedObject(sl, kLTSublayerOrigMetaKey);
+            if (meta) {
+                sl.frame = [(NSValue *)meta[0] CGRectValue];
+                ((CAShapeLayer *)sl).path = [(UIBezierPath *)meta[1] CGPath];
+            }
+        }
+    }
+    [gLTTimeBoxViews removeAllObjects];
+    gLTTimeBoxPrimary = nil;
+}
+
 @implementation LTRectPanTarget
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
     (void)touch;
-    return (gLTNativeEditActive && gTimeActive == 2 && prefEnabled());
+    return (gLTNativeEditActive && !gLTNativeFont2PlusMode && gTimeActive == 2 && prefEnabled());
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
     (void)gr;
-    return (gLTNativeEditActive && gTimeActive == 2 && prefEnabled());
+    return (gLTNativeEditActive && !gLTNativeFont2PlusMode && gTimeActive == 2 && prefEnabled());
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     (void)other;
@@ -6679,6 +6964,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
 }
 - (void)handlePan:(UIPanGestureRecognizer *)gr {
     @try {
+        if (gLTNativeFont2PlusMode) return;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (gr.state == UIGestureRecognizerStateBegan) {
             if (!gLTNativeEditActive) LTEnterNativeEditSession(@"handle-pan-began");
@@ -6694,11 +6980,16 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             gLTPanUntil = now + 8.0;
             gLTLastStyleSignalAt = now;
             gLTLastEditorSeenAt = now;
-            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 把手拖动拉长开始 startHGHT=%.1f", gLTPanStartAxis]);
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 原生时间框把手拖动拉长开始 startHGHT=%.1f", gLTPanStartAxis]);
         } else if (gr.state == UIGestureRecognizerStateChanged) {
             if (!gLTPanActive) return;
             CGFloat dy = [gr translationInView:gr.view].y;
-            CGFloat newAxis = gLTPanStartAxis + dy * 1.6;   // 向下拖把手拉长、向上缩短（对齐 LG 的 initialHeight + dy 方向）
+            // 按真实墨迹高度斜率换算：约 (H500 - H100)/400 pt/轴单位，让手指 1:1 拖动字形底
+            CGFloat h100 = BTMeasureAxisGlyphH(100.0);
+            CGFloat h500 = BTMeasureAxisGlyphH(500.0);
+            CGFloat k = (h500 > h100 + 20.0) ? ((h500 - h100) / 400.0) : 0.71;
+            if (k < 0.35) k = 0.35;
+            CGFloat newAxis = gLTPanStartAxis + dy / k;
             if (newAxis < 100.0) newAxis = 100.0;
             if (newAxis > 500.0) newAxis = 500.0;
             gBTBaseAxis = newAxis;
@@ -6709,11 +7000,12 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             gLTLastStyleSignalAt = now;
             gLTLastEditorSeenAt = now;
             LTReapplyBTVisualNow();
+            LTStretchNativeTimeBoxes();
             LTRectOverlaySync(NO);
             static NSTimeInterval sLastMoveLog = 0;
             if (now - sLastMoveLog > 0.25) {
                 sLastMoveLog = now;
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 把手拖动拉长中 HGHT=%.1f dy=%.1f", newAxis, dy]);
+                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 原生时间框把手拉长中 HGHT=%.1f dy=%.1f", newAxis, dy]);
             }
         } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled || gr.state == UIGestureRecognizerStateFailed) {
             if (!gLTPanActive) return;
@@ -6748,7 +7040,6 @@ static BOOL LTRectEnsureOverlay(void) {
         if (gLTOverlayWindow) {
             UIWindowScene *ws = LTRectBestWindowScene();
             if (ws && gLTOverlayWindow.windowScene != ws && gLTPanActive == NO) {
-                // 场景切换时重建 overlay，避免跨 scene 坐标错位
                 gLTOverlayWindow.hidden = YES;
                 gLTOverlayWindow = nil;
             } else {
@@ -6773,16 +7064,7 @@ static BOOL LTRectEnsureOverlay(void) {
         rvc.view.frame = CGRectMake(0, 0, b.size.width, b.size.height);
         w.rootViewController = rvc;
 
-        CAShapeLayer *ret = [CAShapeLayer layer];
-        ret.fillColor = [UIColor clearColor].CGColor;
-        ret.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
-        ret.lineWidth = 2.0;
-        ret.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.45].CGColor;
-        ret.shadowOpacity = 0.35;
-        ret.shadowRadius = 2.0;
-        ret.shadowOffset = CGSizeZero;
-        [w.rootViewController.view.layer addSublayer:ret];
-
+        // 190：彻底移除自绘外框 layer（ltReticleLayer 不再创建），只保留右下角白色圆弧把手
         UIView *hv = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 32.0, 32.0)];
         hv.backgroundColor = [UIColor clearColor];
         hv.userInteractionEnabled = YES;
@@ -6813,7 +7095,6 @@ static BOOL LTRectEnsureOverlay(void) {
         pan.delegate = pt;
         [rvc.view addGestureRecognizer:pan];
 
-        w.ltReticleLayer = ret;
         w.ltHandleView = hv;
         w.ltHandleArcLayer = arc;
         w.ltPan = pan;
@@ -6821,10 +7102,10 @@ static BOOL LTRectEnsureOverlay(void) {
         w.windowLevel = 1000.0;
         w.hidden = NO;   // 绝不调用 makeKeyAndVisible / makeKeyWindow
         gLTOverlayWindow = w;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 外框+把手 overlay window 已创建 frame=%@", NSStringFromCGRect(w.frame)]);
+        writeLog(@"[NATIVE-EDIT] 190 仅把手穿透 overlay window 已创建（无自绘外框）");
         return YES;
     } @catch (__unused NSException *e) {
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 创建外框 window 异常：%@", e]);
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 创建把手 window 异常：%@", e]);
         return NO;
     }
 }
@@ -6836,17 +7117,22 @@ static void LTRectOverlayHide(void) {
 }
 
 static void LTRectOverlaySync(BOOL updateLevel) {
-    if (!gLTNativeEditActive || !gHourLabel || gTimeActive != 2) return;
+    if (!gLTNativeEditActive || !gHourLabel || gTimeActive != 2 || gLTNativeFont2PlusMode) {
+        LTRectOverlayHide();
+        return;
+    }
     @try {
-        if (!gHourLabel.window || gHourLabel.hidden || gHourLabel.alpha < 0.05) {
-            if (gLTOverlayWindow) gLTOverlayWindow.hidden = YES;
+        if (!prefEnabled() || !gHourLabel.window) {
+            LTRectOverlayHide();
             return;
         }
+        // 拉伸原生时间圆角框跟随字形高度
+        LTStretchNativeTimeBoxes();
+
         if (!LTRectEnsureOverlay()) return;
         LTRectPassThroughWindow *w = gLTOverlayWindow;
         if (!w) return;
 
-        // 更新 windowLevel 到当前最顶的非键盘全屏窗口之上（保证原生编辑弹出的面板不会盖住把手）
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (updateLevel || now - gLTLastOverlayLevelAt > 0.6) {
             gLTLastOverlayLevelAt = now;
@@ -6864,67 +7150,583 @@ static void LTRectOverlaySync(BOOL updateLevel) {
                 w.windowLevel = topLevel + 1.0;
             }
         }
-        if (w.hidden) w.hidden = NO;
 
-        // 计算可见字形真实墨迹外接框（不用 gHourLabel 预留 500 轴的 413pt 高 frame）
-        UIFont *f = nil;
-        CGFloat topInB = gBTSize * 0.04;
-        NSString *txt = gHourLabel.text ?: @"00:00";
-        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-            BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
-            if (tl.btFont) f = tl.btFont;
-            if (tl.btTopInBounds > 0.0) topInB = tl.btTopInBounds;
-            if (tl.btText.length) txt = tl.btText;
-        }
-        if (!f) f = gHourLabel.font;
-        if (!f) f = [UIFont systemFontOfSize:gBTSize];
-
-        CGFloat cw = gHourLabel.bounds.size.width > 0 ? gHourLabel.bounds.size.width : w.bounds.size.width;
-        CGFloat lineW = 0.0;
-        @try {
-            NSAttributedString *as = [[NSAttributedString alloc] initWithString:txt attributes:@{ (id)kCTFontAttributeName: f }];
-            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-            if (line) {
-                lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-                CFRelease(line);
+        // 把手贴在原生时间圆角框右下角（若原生框尚未识别到，暂隐藏把手避免凭空出现错位框/点）
+        CGRect cornerInW = CGRectZero;
+        BOOL haveCorner = NO;
+        if (gLTTimeBoxPrimary && gLTTimeBoxPrimary.window && gLTTimeBoxPrimary.superview) {
+            UIView *bv = gLTTimeBoxPrimary;
+            UIWindow *bWin = bv.window;
+            CGRect boxInWin = [bv convertRect:bv.bounds toView:bWin];
+            CGRect boxInW = [w convertRect:boxInWin fromWindow:bWin];
+            if (!isnan(boxInW.origin.x) && boxInW.size.width > 40.0) {
+                cornerInW = boxInW;
+                haveCorner = YES;
             }
-        } @catch (__unused NSException *e) {}
-        if (lineW < 20.0 || lineW > cw * 1.2) lineW = MIN(cw * 0.86, gBTSize * 2.4);
-
-        CGFloat inkH = BTMeasureGlyphHeight(f);
-        if (inkH < 20.0 || inkH > 700.0) inkH = (gBTLastGlyphH > 40.0 ? gBTLastGlyphH : gBTSize * 2.0);
-        CGRect localGlyph = CGRectMake((cw - lineW) * 0.5, topInB, lineW, inkH);
-
-        // 转换到 overlay window 坐标：先转 gHourLabel 所在 window（同 window 内 convert 最准），再跨 window convert
-        UIWindow *srcWin = gHourLabel.window;
-        CGRect glyphBox = CGRectZero;
-        if (srcWin) {
-            CGRect rInSrc = [gHourLabel convertRect:localGlyph toView:srcWin];
-            glyphBox = [w convertRect:rInSrc fromWindow:srcWin];
-        } else {
-            glyphBox = [gHourLabel convertRect:localGlyph toView:nil];
         }
-        if (isnan(glyphBox.origin.x) || isnan(glyphBox.origin.y) || isnan(glyphBox.size.height) ||
-            glyphBox.size.width < 20.0 || glyphBox.size.height < 10.0 ||
-            glyphBox.origin.y < -200.0 || glyphBox.origin.y > w.bounds.size.height + 100.0) {
-            static NSTimeInterval sBadBoxLog = 0;
-            if (now - sBadBoxLog > 2.0) {
-                sBadBoxLog = now;
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 字形框换算异常已跳过 frame=%@", NSStringFromCGRect(glyphBox)]);
-            }
+        if (!haveCorner) {
+            if (!w.hidden) w.hidden = YES;
             return;
         }
-
-        // LG 精确外框：glyphBox 外扩 9pt，圆角 18
-        CGRect retRect = CGRectInset(glyphBox, -9.0, -9.0);
+        if (w.hidden) w.hidden = NO;
         [CATransaction begin];
-        [CATransaction setDisableActions:YES];   // 关掉隐式动画，跟手拉伸零延迟
-        w.ltReticleLayer.frame = w.bounds;
-        w.ltReticleLayer.path = [UIBezierPath bezierPathWithRoundedRect:retRect cornerRadius:18.0].CGPath;
-        // reticle 在 rootView 内容下层、把手在上层：rootView.layer 的子 layer 默认排在 subviews 之下，不会遮挡文字/把手。
-        // 把手放在外框右下角（32x32 内弧线落在框右下角边缘上）
-        w.ltHandleView.frame = CGRectMake(CGRectGetMaxX(retRect) - 18.0, CGRectGetMaxY(retRect) - 22.0, 32.0, 32.0);
+        [CATransaction setDisableActions:YES];
+        // 弧线局部中点约 (19.7,19.7) 恰好压在原生框右下角顶点上
+        w.ltHandleView.frame = CGRectMake(CGRectGetMaxX(cornerInW) - 19.7, CGRectGetMaxY(cornerInW) - 19.7, 32.0, 32.0);
+        w.ltHandleView.hidden = NO;
         [CATransaction commit];
+    } @catch (__unused NSException *e) {}
+}
+
+// ===================== 190：第 1 个字体 = 自绘可拉长时间2；第 2+ 个字体 = 原生选中时间字体 =====================
+static void LTWriteSinglePref(NSString *key, id value) {
+    if (!key || !value) return;
+    @try {
+        NSMutableDictionary *p = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
+        [p setObject:value forKey:key];
+        [p writeToFile:kPrefsPath atomically:YES];
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTEnforceNativeFontTimeMode(void) {
+    if (!prefEnabled()) return;
+    if (gLTNativeFont2PlusMode) {
+        if (gHourLabel) {
+            if (!gHourLabel.hidden) gHourLabel.hidden = YES;
+            LTGlassRemoveLabel(gHourLabel);
+        }
+        if (gTimeActive == 2) {
+            if (gMinuteLabel) gMinuteLabel.hidden = YES;
+            if (gColonLabel) gColonLabel.hidden = YES;
+        }
+        if (gShrinkEnabled && gTimeActive == 2) { BTShrinkStopLink(); }
+        // 恢复原生时间 label 与 CSProminentTimeView 视图链显示（本插件时间1/2曾隐藏过它们）
+        restoreNativeTime();
+        id tvObj = LTFindNativeTimeView();
+        if ([tvObj isKindOfClass:[UIView class]]) {
+            UIView *tv = (UIView *)tvObj;
+            BOOL chainChanged = NO;
+            for (UIView *v = tv; v; v = v.superview) {
+                NSString *cn = NSStringFromClass([v class]);
+                if (v.isHidden) { v.hidden = NO; chainChanged = YES; }
+                if (v.alpha < 0.05) { v.alpha = 1.0; chainChanged = YES; }
+                if ([cn containsString:@"CSProminentDisplayView"] || [cn containsString:@"SBFLockScreenDateView"] || [v isKindOfClass:[UIWindow class]]) break;
+            }
+            if (chainChanged) {
+                static NSTimeInterval sChainLogAt = 0;
+                NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+                if (now - sChainLogAt > 2.0) {
+                    sChainLogAt = now;
+                    writeLog([NSString stringWithFormat:@"[NATIVE-FONT] 第2+字体原生时间显示已恢复 tvFrame=%@", NSStringFromCGRect(tv.frame)]);
+                }
+            }
+        }
+    } else {
+        if (gTimeActive != 0) {
+            id tvObj = LTFindNativeTimeView();
+            if ([tvObj isKindOfClass:[UIView class]] && ![(UIView *)tvObj isHidden]) {
+                [(UIView *)tvObj setHidden:YES];
+            }
+        }
+        if (gTimeActive == 2 && !gLTPanActive) {
+            if (gMinuteLabel && !gTimeSplit && !gMinuteLabel.hidden) gMinuteLabel.hidden = YES;
+        }
+    }
+}
+
+static void LTSetSelectedFontIndex(NSInteger idx, NSString *why) {
+    if (idx < 0) idx = 0;
+    BOOL nativeFont = (idx > 0);
+    BOOL modeChanged = (nativeFont != gLTNativeFont2PlusMode);
+    if (modeChanged) {
+        gLTNativeFont2PlusMode = nativeFont;
+        LTWriteSinglePref(@"NativeTimeFontIdx", @(nativeFont ? 1 : 0));
+        writeLog([NSString stringWithFormat:@"[NATIVE-FONT] 字体卡切换 -> 第%ld个字体 (%@) by %@",
+                  (long)(idx + 1), nativeFont ? @"切回原生选中字体" : @"恢复漾时时间2与把手", why ?: @""]);
+        LTEnforceNativeFontTimeMode();
+        if (!nativeFont) {
+            LTRestoreNativeTimeBoxes();
+            if (gHourLabel) gHourLabel.hidden = NO;
+            dumpAndHideNative();
+            LTReapplyBTVisualNow();
+            LTApplyNativeWeightAndColor(nil, nil, @"font1-restore");
+            LTRectOverlaySync(NO);
+        } else {
+            LTRectOverlayHide();
+            LTRestoreNativeTimeBoxes();
+        }
+        sweepWidgetViews();
+        reapplyTrackedWidgets();
+    }
+}
+
+// 颜色偏蓝判定（选中字体卡蓝框）
+static BOOL LTColorIsBlueSelection(CGColorRef cg) {
+    if (!cg || CGColorGetAlpha(cg) < 0.2) return NO;
+    size_t n = CGColorGetNumberOfComponents(cg);
+    if (n < 4) return NO;
+    const CGFloat *c = CGColorGetComponents(cg);
+    if (!c) return NO;
+    return (c[2] > 0.55 && c[2] - c[0] > 0.22 && c[2] - c[1] > 0.08);
+}
+
+static BOOL LTViewBlueSelected(UIView *v) {
+    if (class_getInstanceMethod([v class], @selector(isSelected))) {
+        @try {
+            BOOL sel = ((BOOL (*)(id, SEL))objc_msgSend)(v, @selector(isSelected));
+            if (sel) return YES;
+        } @catch (__unused NSException *e) {}
+    }
+    if (v.layer.borderWidth >= 0.8 && LTColorIsBlueSelection(v.layer.borderColor)) return YES;
+    for (CALayer *sl in v.layer.sublayers) {
+        if ([sl isKindOfClass:[CAShapeLayer class]]) {
+            CAShapeLayer *sh = (CAShapeLayer *)sl;
+            if (LTColorIsBlueSelection(sh.strokeColor) && sh.lineWidth >= 1.0) return YES;
+        } else if (sl.borderWidth >= 0.8 && LTColorIsBlueSelection(sl.borderColor)) {
+            return YES;
+        }
+    }
+    for (UIView *sub in v.subviews) {
+        if (sub.layer.borderWidth >= 0.8 && LTColorIsBlueSelection(sub.layer.borderColor)) return YES;
+        for (CALayer *sl in sub.layer.sublayers) {
+            if ([sl isKindOfClass:[CAShapeLayer class]]) {
+                CAShapeLayer *sh = (CAShapeLayer *)sl;
+                if (LTColorIsBlueSelection(sh.strokeColor) && sh.lineWidth >= 1.0) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL LTViewHasDigitLabel(UIView *v) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = [(UILabel *)v text];
+        if (t.length >= 1 && t.length <= 4) {
+            NSCharacterSet *nonDigit = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+            if ([t rangeOfCharacterFromSet:nonDigit].location == NSNotFound) return YES;
+        }
+    }
+    for (UIView *sub in v.subviews) {
+        if (LTViewHasDigitLabel(sub)) return YES;
+    }
+    return NO;
+}
+
+// 在“字体与颜色”VC view 内探测横向排列的字体缩略卡行（返回按 minX 排序的卡片数组）
+static NSArray<UIView *> *LTDetectFontCardRow(UIView *fcView, BOOL *outBlueFound) {
+    if (outBlueFound) *outBlueFound = NO;
+    if (!fcView || !fcView.window) return nil;
+    CGRect fcR = [fcView convertRect:fcView.bounds toView:nil];
+    NSMutableArray<UIView *> *cands = [NSMutableArray array];
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:fcView];
+    while (stack.count) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        if (v != fcView && (v.isHidden || v.alpha < 0.1)) continue;
+        if ([v isKindOfClass:[UISlider class]] || [v isKindOfClass:[UISwitch class]] || [v isKindOfClass:[UILabel class]]) continue;
+        if (v != fcView && v.superview) {
+            CGRect r = [v convertRect:v.bounds toView:nil];
+            CGFloat w = r.size.width, h = r.size.height;
+            if (w >= 38.0 && w <= 100.0 && h >= 38.0 && h <= 112.0 && w / h > 0.55 && w / h < 1.9) {
+                NSString *cn = NSStringFromClass([v class]);
+                BOOL nameHit = ([cn containsString:@"Font"] || [cn containsString:@"Preview"] || [cn containsString:@"Card"] || [cn containsString:@"Cell"]);
+                if (nameHit || LTViewHasDigitLabel(v) || [v isKindOfClass:[UIButton class]]) {
+                    // 排除嵌套包含另一候选子卡的情况（只保留最内层卡或单一层级由下方 minX 去重解决）
+                    [cands addObject:v];
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    if (cands.count < 2) return nil;
+
+    // 按 minY 聚类成行
+    [cands sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGRect ra = [a convertRect:a.bounds toView:nil], rb = [b convertRect:b.bounds toView:nil];
+        if (fabs(ra.origin.y - rb.origin.y) > 1.0) return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
+        return ra.origin.x < rb.origin.x ? NSOrderedAscending : (ra.origin.x > rb.origin.x ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableArray<NSMutableArray<UIView *> *> *rows = [NSMutableArray array];
+    for (UIView *v in cands) {
+        CGRect r = [v convertRect:v.bounds toView:nil];
+        if (r.origin.y < fcR.origin.y + 20.0) continue;
+        BOOL placed = NO;
+        for (NSMutableArray<UIView *> *row in rows) {
+            UIView *r0 = row.firstObject;
+            CGRect rr0 = [r0 convertRect:r0.bounds toView:nil];
+            if (fabs(r.origin.y - rr0.origin.y) < 12.0) {
+                [row addObject:v]; placed = YES; break;
+            }
+        }
+        if (!placed) [rows addObject:[NSMutableArray arrayWithObject:v]];
+    }
+
+    NSMutableArray<UIView *> *bestRow = nil;
+    NSInteger bestScore = -1000;
+    for (NSMutableArray<UIView *> *row in rows) {
+        if (row.count < 2) continue;
+        [row sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+            CGFloat xa = [a convertRect:a.bounds toView:nil].origin.x, xb = [b convertRect:b.bounds toView:nil].origin.x;
+            return xa < xb ? NSOrderedAscending : (xa > xb ? NSOrderedDescending : NSOrderedSame);
+        }];
+        // minX 去重（嵌套子卡重叠只保留最外/首个）
+        NSMutableArray<UIView *> *dedup = [NSMutableArray array];
+        for (UIView *v in row) {
+            CGFloat vx = [v convertRect:v.bounds toView:nil].origin.x;
+            CGFloat lastX = dedup.count ? [dedup.lastObject convertRect:dedup.lastObject.bounds toView:nil].origin.x : -1000;
+            if (vx - lastX > 12.0) [dedup addObject:v];
+        }
+        if (dedup.count < 2) continue;
+        BOOL blueFound = NO;
+        for (UIView *v in dedup) if (LTViewBlueSelected(v)) { blueFound = YES; break; }
+        NSInteger score = (NSInteger)dedup.count * 10 + (blueFound ? 120 : 0);
+        if (score > bestScore) { bestScore = score; bestRow = dedup; }
+    }
+    if (outBlueFound && bestRow) {
+        for (UIView *v in bestRow) if (LTViewBlueSelected(v)) { *outBlueFound = YES; break; }
+    }
+    return bestRow;
+}
+
+// 查找当前可见的原生编辑器 VC（按类名子串匹配，要求 view.window 可见）
+static UIViewController *LTFindVisibleVCByClassSub(NSString *subStr) {
+    if (!subStr.length) return nil;
+    for (UIWindow *w in LTVisibleSceneWindows()) {
+        if (!w || w.hidden || w == gLTOverlayWindow) continue;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (v != w && (v == gContainer || v == gLTOverlayWindow)) continue;
+            id responder = [v nextResponder];
+            while (responder) {
+                if ([responder isKindOfClass:[UIViewController class]]) {
+                    UIViewController *vc = (UIViewController *)responder;
+                    if ([NSStringFromClass([vc class]) containsString:subStr] && vc.view.window != nil) return vc;
+                    break;
+                }
+                responder = [responder nextResponder];
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+    return nil;
+}
+
+// 字体缩略卡点击手势：只识别点落在缩略卡行区域内的情况，cancelsTouchesInView=NO 不影响原生点击
+@interface LTFontCardTapTarget : NSObject <UIGestureRecognizerDelegate>
+- (void)onCardTap:(UITapGestureRecognizer *)gr;
+@end
+static LTFontCardTapTarget *gFontCardTapTarget = nil;
+
+@implementation LTFontCardTapTarget
+- (void)onCardTap:(UITapGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded) return;
+    if (!gLTNativeEditActive || !prefEnabled()) return;
+    @try {
+        CGPoint pInView = [gr locationInView:gr.view];
+        CGPoint pScreen = [gr.view convertPoint:pInView toView:nil];
+        NSArray<UIView *> *row = LTDetectFontCardRow(gr.view, NULL);
+        if (row.count < 2) return;
+        CGFloat minY = 1e9, maxY = -1e9;
+        for (UIView *v in row) {
+            CGRect r = [v convertRect:v.bounds toView:nil];
+            minY = MIN(minY, r.origin.y); maxY = MAX(maxY, CGRectGetMaxY(r));
+        }
+        if (pScreen.y < minY - 10.0 || pScreen.y > maxY + 10.0) return;
+        NSInteger bestIdx = -1;
+        CGFloat bestDist = 1e9;
+        for (NSInteger i = 0; i < (NSInteger)row.count; i++) {
+            CGRect r = [row[i] convertRect:row[i].bounds toView:nil];
+            if (CGRectContainsPoint(r, pScreen)) { bestIdx = i; break; }
+            CGFloat cx = CGRectGetMidX(r);
+            CGFloat d = fabs(pScreen.x - cx);
+            if (d < bestDist) { bestDist = d; bestIdx = i; }
+        }
+        if (bestIdx >= 0) LTSetSelectedFontIndex(bestIdx, @"tap-font-card");
+    } @catch (__unused NSException *e) {}
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    (void)gr; (void)other; return YES;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
+    (void)gr; return YES;
+}
+@end
+
+static void LTPollNativeFontCardSelection(void) {
+    @try {
+        UIViewController *fcVC = LTFindVisibleVCByClassSub(@"FontAndColorPicker");
+        if (!fcVC || !fcVC.isViewLoaded || !fcVC.view) return;
+        UIView *v = fcVC.view;
+        if (!objc_getAssociatedObject(v, kLTFontCardTapGRKey)) {
+            if (!gFontCardTapTarget) gFontCardTapTarget = [[LTFontCardTapTarget alloc] init];
+            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gFontCardTapTarget action:@selector(onCardTap:)];
+            tap.cancelsTouchesInView = NO;
+            tap.delaysTouchesBegan = NO;
+            tap.delaysTouchesEnded = NO;
+            tap.delegate = gFontCardTapTarget;
+            [v addGestureRecognizer:tap];
+            objc_setAssociatedObject(v, kLTFontCardTapGRKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            writeLog(@"[NATIVE-FONT] 字体卡点击监听已挂载到 FontAndColorPicker view");
+        }
+        BOOL blueFound = NO;
+        NSArray<UIView *> *row = LTDetectFontCardRow(v, &blueFound);
+        if (!blueFound || row.count < 2) return;
+        for (NSInteger i = 0; i < (NSInteger)row.count; i++) {
+            if (LTViewBlueSelected(row[i])) {
+                LTSetSelectedFontIndex(i, @"blue-border-poll");
+                return;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+// ===================== 190：原生颜色面板最底部颜色滑杆下新增“玻璃强度”滑杆（参考 LG verticalStack 挂载） =====================
+static void LTApplyGlassSliderPct(CGFloat pct, BOOL touchUp);
+
+@interface LTGlassStrengthPanelView : UIView
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *valLabel;
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) NSLayoutConstraint *heightC;
+@property (nonatomic, assign) NSTimeInterval lastWriteAt;
+- (void)reloadInitialValue;
+@end
+
+@implementation LTGlassStrengthPanelView
+- (instancetype)init {
+    self = [super initWithFrame:CGRectMake(0, 0, 260.0, 64.0)];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = YES;
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(2.0, 2.0, 160.0, 20.0)];
+        _titleLabel.text = @"玻璃强度";
+        _titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+        _titleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+        [self addSubview:_titleLabel];
+
+        _valLabel = [[UILabel alloc] initWithFrame:CGRectMake(160.0, 2.0, 98.0, 20.0)];
+        _valLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
+        _valLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.72];
+        _valLabel.textAlignment = NSTextAlignmentRight;
+        [self addSubview:_valLabel];
+
+        _slider = [[UISlider alloc] initWithFrame:CGRectMake(0.0, 26.0, 256.0, 32.0)];
+        _slider.minimumValue = 0.0;
+        _slider.maximumValue = 100.0;
+        _slider.continuous = YES;
+        _slider.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.88];
+        _slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.28];
+        [_slider addTarget:self action:@selector(onSliderValueChanged:) forControlEvents:UIControlEventValueChanged];
+        [_slider addTarget:self action:@selector(onSliderTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+        [self addSubview:_slider];
+
+        [self reloadInitialValue];
+        _heightC = [self.heightAnchor constraintEqualToConstant:64.0];
+        _heightC.active = YES;
+    }
+    return self;
+}
+- (void)reloadInitialValue {
+    CGFloat pct = readFloat(loadPrefs(), @"GlassStrength", gLTGlassStrength * 100.0);
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    self.slider.value = (float)pct;
+    self.valLabel.text = [NSString stringWithFormat:@"%.0f%%", round(pct)];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width > 40.0 ? self.bounds.size.width : 256.0;
+    CGFloat tw = w - 76.0;
+    self.titleLabel.frame = CGRectMake(2.0, 2.0, tw, 20.0);
+    self.valLabel.frame = CGRectMake(w - 70.0, 2.0, 68.0, 20.0);
+    self.slider.frame = CGRectMake(0.0, 26.0, w, 32.0);
+}
+- (void)onSliderValueChanged:(UISlider *)s {
+    LTApplyGlassSliderPct(s.value, NO);
+    self.valLabel.text = [NSString stringWithFormat:@"%.0f%%", round(s.value)];
+}
+- (void)onSliderTouchUp:(UISlider *)s {
+    LTApplyGlassSliderPct(s.value, YES);
+}
+@end
+
+static void LTApplyGlassSliderPct(CGFloat pct, BOOL touchUp) {
+    @try {
+        pct = round(pct);
+        if (pct < 0.0) pct = 0.0;
+        if (pct > 100.0) pct = 100.0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        gLTGlassStrength = pct / 100.0;
+        if (pct > 0.5) gLTGlassEnabled = YES;   // 强度 > 0 时自动开启玻璃，保证拖动立即可见
+        else gLTGlassEnabled = NO;
+
+        static NSTimeInterval sLastP = 0.0;
+        if (touchUp || now - sLastP > 0.15) {
+            sLastP = now;
+            NSMutableDictionary *p = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath] ?: [NSMutableDictionary dictionary];
+            [p setObject:[NSString stringWithFormat:@"%.0f", pct] forKey:@"GlassStrength"];
+            [p setObject:@(pct > 0.5) forKey:@"GlassEnabled"];
+            [p writeToFile:kPrefsPath atomically:YES];
+        }
+        if (pct <= 0.5) {
+            LTGlassRemoveAll();
+            if (gHourLabel) LTGlassSetTimeTextColor(gHourLabel, gLTNativeColorOverride ?: gBTColor);
+        }
+        LTGlassSyncAll();
+
+        if (touchUp) {
+            sLastP = now;
+            writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] 松手保存玻璃强度 GlassStrength=%.0f GlassEnabled=%d", pct, gLTGlassEnabled]);
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
+        }
+    } @catch (__unused NSException *e) {
+        writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] 应用玻璃强度异常：%@", e]);
+    }
+}
+
+static UIStackView *LTGlassPanelVerticalStack(id vc) {
+    if (!vc) return nil;
+    @try {
+        id st = [vc valueForKey:@"verticalStack"];
+        if ([st isKindOfClass:[UIStackView class]]) return (UIStackView *)st;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void LTNotifyColorPickerHeightChanged(UIViewController *vc) {
+    @try {
+        LTGlassStrengthPanelView *p = objc_getAssociatedObject(vc, kLTGlassPanelKey);
+        if (!p || !p.superview) return;
+        id already = objc_getAssociatedObject(vc, kLTGlassHeightNotifiedKey);
+        if ([already isKindOfClass:[NSNumber class]] && [(NSNumber *)already boolValue]) return;
+        objc_setAssociatedObject(vc, kLTGlassHeightNotifiedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SEL sel = NSSelectorFromString(@"colorPickerComponentViewControllerDidChangeHeight:");
+        id del = LTCallObjectGetter(vc, @selector(delegate));
+        if (!del) {
+            @try { del = [vc valueForKey:@"delegate"]; } @catch (__unused NSException *e) {}
+        }
+        if (del && [del respondsToSelector:sel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(del, sel, p);
+            writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] 已通知高度变化回调 -> %@", NSStringFromClass([del class])]);
+        } else {
+            writeLog(@"[GLASS-SLIDER] delegate 未响应高度回调（由 heightConstraint + estimatedHeight 撑高）");
+        }
+        // 稍后补一次通知，确保原生 sheet 初始动画完成后高度已含新增滑杆
+        __weak UIViewController *wvc = vc;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try {
+                UIViewController *sv = wvc;
+                if (!sv || !sv.isViewLoaded || !sv.view.window) return;
+                LTGlassStrengthPanelView *pv = objc_getAssociatedObject(sv, kLTGlassPanelKey);
+                id del2 = LTCallObjectGetter(sv, @selector(delegate));
+                SEL sel2 = NSSelectorFromString(@"colorPickerComponentViewControllerDidChangeHeight:");
+                if (pv && del2 && [del2 respondsToSelector:sel2]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(del2, sel2, pv);
+                }
+            } @catch (__unused NSException *e) {}
+        });
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTSyncGlassSliderOnColorPickerVC(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded || !vc.view || !vc.view.window) return;
+    @try {
+        UIStackView *stack = LTGlassPanelVerticalStack(vc);
+        if (!stack) {
+            writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] VC %@ 未找到 verticalStack（稍后重试）", NSStringFromClass([vc class])]);
+            return;
+        }
+        LTGlassStrengthPanelView *p = objc_getAssociatedObject(vc, kLTGlassPanelKey);
+        BOOL justCreated = NO;
+        if (!p) {
+            p = [[LTGlassStrengthPanelView alloc] init];
+            objc_setAssociatedObject(vc, kLTGlassPanelKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            justCreated = YES;
+        }
+        if (p.superview != stack || stack.arrangedSubviews.lastObject != p) {
+            UIView *prevLast = stack.arrangedSubviews.lastObject;
+            [stack addArrangedSubview:p];   // 放到 arrangedSubviews 最末尾 = 原生颜色渐变滑杆下面
+            [NSLayoutConstraint activateConstraints:@[
+                [p.widthAnchor constraintEqualToAnchor:stack.widthAnchor]
+            ]];
+            writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] 玻璃强度滑杆已挂到 %@ 的 verticalStack 末尾（前一个末尾子视图=%@ 共%lu项）",
+                      NSStringFromClass([vc class]), prevLast ? NSStringFromClass([prevLast class]) : @"none",
+                      (unsigned long)stack.arrangedSubviews.count]);
+        }
+        p.hidden = NO;
+        p.alpha = 1.0;
+        if (justCreated) {
+            LTNotifyColorPickerHeightChanged(vc);
+        }
+    } @catch (__unused NSException *e) {
+        writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] 挂载异常：%@", e]);
+    }
+}
+
+static IMP sOrigColorPickerVWA = NULL;
+static IMP sOrigColorPickerVDLS = NULL;
+static IMP sOrigColorPickerEstH = NULL;
+
+static void LTHookColorPickerVWA(id self, SEL _cmd, BOOL animated) {
+    if (sOrigColorPickerVWA) ((void (*)(id, SEL, BOOL))sOrigColorPickerVWA)(self, _cmd, animated);
+    @try {
+        __weak id ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LTSyncGlassSliderOnColorPickerVC((UIViewController *)ws);
+        });
+    } @catch (__unused NSException *e) {}
+}
+static void LTHookColorPickerVDLS(id self, SEL _cmd) {
+    if (sOrigColorPickerVDLS) ((void (*)(id, SEL))sOrigColorPickerVDLS)(self, _cmd);
+    @try {
+        UIViewController *vc = (UIViewController *)self;
+        if (!vc.view.window) return;
+        LTGlassStrengthPanelView *p = objc_getAssociatedObject(self, kLTGlassPanelKey);
+        if (!p || p.superview != LTGlassPanelVerticalStack(self)) {
+            LTSyncGlassSliderOnColorPickerVC(vc);
+        }
+    } @catch (__unused NSException *e) {}
+}
+static double LTHookColorPickerEstH(id self, SEL _cmd) {
+    double base = sOrigColorPickerEstH ? ((double (*)(id, SEL))sOrigColorPickerEstH)(self, _cmd) : 200.0;
+    LTGlassStrengthPanelView *p = objc_getAssociatedObject(self, kLTGlassPanelKey);
+    CGFloat extra = (p && p.superview) ? p.heightC.constant : 0.0;
+    return base + extra;
+}
+
+// 安全安装 hook：若本类未直接实现该方法，则在子类 addMethod 覆盖父类 IMP（绝不污染父类其它子类）
+static void LTInstallHookSafe(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    if (!cls || !sel || !newImp || !outOrig || *outOrig != NULL) return;
+    Method own = NULL;
+    unsigned int mc = 0;
+    Method *list = class_copyMethodList(cls, &mc);
+    for (unsigned int i = 0; i < mc; i++) {
+        if (method_getName(list[i]) == sel) { own = list[i]; break; }
+    }
+    if (list) free(list);
+    Method any = class_getInstanceMethod(cls, sel);
+    IMP cur = any ? method_getImplementation(any) : NULL;
+    if (!cur || cur == newImp) return;
+    const char *types = method_getTypeEncoding(any);
+    if (own) {
+        *outOrig = method_setImplementation(own, newImp);
+    } else if (class_addMethod(cls, sel, newImp, types)) {
+        *outOrig = cur;
+    } else {
+        Method m2 = class_getInstanceMethod(cls, sel);
+        *outOrig = m2 ? method_setImplementation(m2, newImp) : NULL;
+    }
+}
+
+static void LTSyncGlassSliderAttachScan(void) {
+    static NSTimeInterval sLastGlassScan = 0.0;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - sLastGlassScan < 0.6) return;
+    sLastGlassScan = now;
+    @try {
+        UIViewController *vc = LTFindVisibleVCByClassSub(@"ColorPickerComponentViewController");
+        if (vc) LTSyncGlassSliderOnColorPickerVC(vc);
     } @catch (__unused NSException *e) {}
 }
 
@@ -6943,6 +7745,8 @@ static void LTExitNativeEditSession(NSString *reason) {
     gLTNativeColorOverride = nil;
     gShrinkEnabled = YES;
     LTRectOverlayHide();
+    LTRestoreNativeTimeBoxes();
+    LTEnforceNativeFontTimeMode();
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
 }
@@ -6964,7 +7768,10 @@ static void LTEnterNativeEditSession(NSString *reason) {
         gShrinkAnimating = NO;
         BTShrinkStopLink();
         gAltWeightCur = 0.0;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，外框+把手直拖模式 v189）", reason ?: @""]);
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，原生框把手+玻璃滑杆 v190）", reason ?: @""]);
+        LTRestoreNativeTimeBoxes();
+        gLTTimeBoxDiagLogged = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ LTPollNativeFontCardSelection(); LTSyncGlassSliderAttachScan(); });
         LTApplyNativeWeightAndColor(nil, nil, @"enter-poll");
     }
     LTRectOverlaySync(YES);
@@ -7010,8 +7817,17 @@ static void LTNativeEditTick(void) {
                     gLTLastWeightPollAt = now;
                     LTApplyNativeWeightAndColor(nil, nil, @"poll-timeview");
                 }
-                // 外框与把手几何跟随字形实时位置/高度
+                // 190：原生框随字形高度拉伸、右下角把手贴合原生框；第2+原生字体模式把手隐藏
                 LTRectOverlaySync(NO);
+                if (now - gLTLastWeightPollAt >= 0.29 || gLTNativeFont2PlusMode) {
+                    LTPollNativeFontCardSelection();
+                }
+                LTSyncGlassSliderAttachScan();
+                LTEnforceNativeFontTimeMode();
+                static NSInteger s190WidSeq = 0;
+                s190WidSeq++;
+                if ((s190WidSeq % 2) == 0) sweepWidgetViews();
+                else reapplyTrackedWidgets();
 
                 // 退出条件：持续 3.5s 无可见编辑器 + 4s 无样式信号 + 不在拖动中
                 BOOL longGone = (now - gLTLastEditorSeenAt > 3.5) &&
@@ -7020,6 +7836,7 @@ static void LTNativeEditTick(void) {
                                 !gLTPanActive;
                 if (longGone) LTExitNativeEditSession(@"editor-gone-confirmed");
             } else {
+                LTEnforceNativeFontTimeMode();
                 if (editorVis || (gLTLastEditorSeenAt > 0.0 && now - gLTLastEditorSeenAt < 0.8)) {
                     LTEnterNativeEditSession(editorVis ? @"tick-scan" : @"recent-editor-signal");
                 }
@@ -7127,7 +7944,7 @@ static void LTHookTimeUpdateTimeString(id self, SEL _cmd) {
             NSString *src = nil;
             UIFont *f = LTFontFromNativeTimeView(tv, &src);
             CGFloat w = LTExtractWghtFromUIFont(f);
-            if (w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
+            if (!gLTNativeFont2PlusMode && w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
                 gBTWeight = w;
                 gLTNativeWeightOverride = w;
                 gLTLastStyleSignalAt = [[NSDate date] timeIntervalSince1970];
@@ -7150,6 +7967,10 @@ static void LTHookPreEditorReticle(id self, SEL _cmd) {
         if (now - gLTLastWeightPollAt > 0.25 && gLTNativeEditActive) {
             gLTLastWeightPollAt = now;
             LTApplyNativeWeightAndColor(nil, nil, @"reticle-poll");
+        }
+        if (gLTNativeEditActive && !gLTNativeFont2PlusMode) {
+            LTStretchNativeTimeBoxes();
+            LTRectOverlaySync(NO);
         }
         if (!gLTNativeEditActive) {
             static NSTimeInterval sLastEnterReq = 0;
@@ -7253,10 +8074,21 @@ static void LTAttachNativeEditIntegration(void) {
                 writeLog(@"[NATIVE-EDIT] PREditorRootViewController 类未找到");
             }
 
+            Class cpCls = NSClassFromString(@"PREditingColorPickerComponentViewController");
+            if (cpCls) {
+                LTInstallHookSafe(cpCls, @selector(viewWillAppear:), (IMP)LTHookColorPickerVWA, &sOrigColorPickerVWA);
+                LTInstallHookSafe(cpCls, @selector(viewDidLayoutSubviews), (IMP)LTHookColorPickerVDLS, &sOrigColorPickerVDLS);
+                LTInstallHookSafe(cpCls, NSSelectorFromString(@"estimatedHeight"), (IMP)LTHookColorPickerEstH, &sOrigColorPickerEstH);
+                writeLog([NSString stringWithFormat:@"[GLASS-SLIDER] ColorPickerComponent hooks: vwa=%d vdls=%d estH=%d",
+                          sOrigColorPickerVWA != NULL, sOrigColorPickerVDLS != NULL, sOrigColorPickerEstH != NULL]);
+            } else {
+                writeLog(@"[GLASS-SLIDER] PREditingColorPickerComponentViewController 类未找到（轮询兜底挂载）");
+            }
+
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v189 原生编辑联动 hook 装配完成（reticle外框+handle圆弧把手穿透window + timeView字重 + 独立定时器）");
+            writeLog(@"[NATIVE-EDIT] v190 原生编辑联动装配完成（原生时间框拉伸+仅右下角把手+字体1/2+切换+颜色下滑杆玻璃强度）");
         } @catch (__unused NSException *e) {
             writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] hook 装配异常：%@", e]);
         }
@@ -7272,6 +8104,8 @@ static void applyStyles(void) {
     }
 
     NSDictionary *prefs = loadPrefs();
+    static BOOL s190FontModeBootLoaded = NO;
+    if (!s190FontModeBootLoaded) { s190FontModeBootLoaded = YES; gLTNativeFont2PlusMode = (readInt(prefs, @"NativeTimeFontIdx", 0) > 0); }
     BOOL masterOn = prefEnabled();
     if (!masterOn) {
         // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
@@ -7373,7 +8207,7 @@ static void applyStyles(void) {
         gBTMinGlyphH = BTMeasureAxisGlyphH(gShrinkHeight);
         if (gBTMinGlyphH > gBTBaseGlyphH) gBTMinGlyphH = gBTBaseGlyphH;
 
-        gHourLabel.hidden = NO;
+        gHourLabel.hidden = gLTNativeFont2PlusMode ? YES : NO;
         gMinuteLabel.hidden = YES;
 
         // 配置变化/锁屏出现时的权威刷新：动画未在跑就直接对齐基础轴（顶部恒为 btTopY，不上移）；
@@ -7542,6 +8376,7 @@ static void applyStyles(void) {
 
     LTAttachNativeEditIntegration();
     refreshTexts();
+    LTEnforceNativeFontTimeMode();
     writeLog([NSString stringWithFormat:
         @"[STYLE] 时间模式=%ld(0关/1时间1/2时间2) 拆分=%d 日期星期=%d 农历=%d 日期星期EN=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
         (long)gTimeActive, gTimeSplit, gDateWeekEnabled, gLunarEnabled,
@@ -7709,7 +8544,7 @@ static BOOL gTimeRestoring = NO;
 - (void)setHidden:(BOOL)hidden {
     // 时间1 开启时才强制隐藏原生时间视图；时间1 关闭 / 总开关关闭：
     // 先主动把容器恢复显示（此前可能被本插件强设 hidden=YES 后系统状态不同步），再放行系统控制
-    if (prefEnabled() && gTimeActive != 0) {
+    if (prefEnabled() && gTimeActive != 0 && !gLTNativeFont2PlusMode) {
         hidden = YES;
         %orig;
     } else {
@@ -7723,9 +8558,9 @@ static BOOL gTimeRestoring = NO;
 }
 - (void)layoutSubviews {
     %orig;
-    if (prefEnabled() && gTimeActive != 0) {
+    if (prefEnabled() && gTimeActive != 0 && !gLTNativeFont2PlusMode) {
         [(UIView *)self setHidden:YES];
-    } else if (prefEnabled() && !gTimeRestoring) {
+    } else if (!gTimeRestoring) {
         if ([(UIView *)self isHidden]) { gTimeRestoring = YES; [(UIView *)self setHidden:NO]; gTimeRestoring = NO; }
     }
 }
@@ -7874,17 +8709,18 @@ static BOOL gDateRestoring = NO;
 // 这里在 setFrame: 入口拦截：当系统把 y 设回基准 y 而我们要求偏移时，立即改为 基准 y + offset
 // 再交给原实现；只改 y、不碰 x/w/h（X 与宽高始终跟随系统布局），带重入标志防递归。
 - (void)setFrame:(CGRect)frame {
-    if (ltApplyingWidgetFrame || !prefEnabled() || gWidgetOffset == 0) {
+    if (ltApplyingWidgetFrame || !prefEnabled()) {
         %orig;
         return;
     }
     NSValue *cached = objc_getAssociatedObject(self, kWidgetOriginalFrameKey);
     if ([cached isKindOfClass:[NSValue class]]) {
         CGRect orig = cached.CGRectValue;
-        if (orig.size.width >= 1 && orig.size.height >= 1 &&
+        CGFloat effWOff = LTWidgetEffectiveOffsetForOrig((UIView *)self, orig);
+        if (orig.size.width >= 1 && orig.size.height >= 1 && fabs(effWOff) >= 0.05 &&
             fabs(frame.origin.y - orig.origin.y) < 0.5) {
             CGRect nf = frame;
-            nf.origin.y = orig.origin.y + gWidgetOffset;
+            nf.origin.y = orig.origin.y + effWOff;
             ltApplyingWidgetFrame = YES;
             %orig;
             ltApplyingWidgetFrame = NO;
