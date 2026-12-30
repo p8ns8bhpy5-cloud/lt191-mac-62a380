@@ -8267,10 +8267,10 @@ static void LTPosterBoardWatchdogTick(void) {
 
     @try {
         NSString *ctor = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil];
-        if ([ctor containsString:@"version=v193"]) {
+        if ([ctor containsString:@"version=v194"]) {
             if (!sReportedOK) {
                 sReportedOK = YES;
-                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v193 LockTimePB");
+                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v194 LockTimePB");
             }
             return;
         }
@@ -8304,11 +8304,11 @@ static void LTPosterBoardWatchdogTick(void) {
             sKillRounds++;
             for (NSNumber *pn in pids) {
                 int rc = kill((pid_t)pn.intValue, SIGKILL);
-                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 未加载 v193，已发 SIGKILL pid=%@ rc=%d 第%ld轮", pn, rc, (long)sKillRounds]);
+                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 未加载 v194，已发 SIGKILL pid=%@ rc=%d 第%ld轮", pn, rc, (long)sKillRounds]);
             }
         } else if (now - sLastFailLogAt > 30.0) {
             sLastFailLogAt = now;
-            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v193 ctor，疑似 PosterBoard 未被 ElleKit 注入或过滤未命中（pids=%@）", (long)sKillRounds, pids]);
+            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v194 ctor，疑似 PosterBoard 未被 ElleKit 注入或过滤未命中（pids=%@）", (long)sKillRounds, pids]);
         }
     } @catch (__unused NSException *e) {}
 }
@@ -8396,12 +8396,12 @@ static void LTAttachNativeEditIntegration(void) {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v193 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
-            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v193（普通 respring 不重启 PosterBoard 时此处会提示）
+            writeLog(@"[NATIVE-EDIT] v194 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
+            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v194（普通 respring 不重启 PosterBoard 时此处会提示）
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 NSString *pbMark = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil] ?: @"";
-                if ([pbMark containsString:@"version=v193"]) {
-                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v193 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
+                if ([pbMark containsString:@"version=v194"]) {
+                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v194 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
                 } else {
                     writeLog(@"[PB-CHECK] 警告：PosterBoard 尚未加载新版 LockTimePB（若仅 respring 可能仍未拉起 PosterBoard，请打开一次锁屏或手动 killall PosterBoard）");
                 }
@@ -9791,7 +9791,7 @@ static int ltAcquireSingletonLock(void) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
         NSString *mark = [NSString stringWithFormat:
-            @"version=v193\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            @"version=v194\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
             [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
         [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chmod("/var/mobile/LockTime.ctor", 0666);
@@ -9802,7 +9802,7 @@ static int ltAcquireSingletonLock(void) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime 已加载 v193（时间1/时间2 合并版，iOS17 nathanlr rootless 原生字体拉长）");
+    writeLog(@"LockTime 已加载 v194（时间1/时间2 合并版，iOS17 nathanlr rootless 原生字体拉长）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); LTAttachNativeEditIntegration(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
