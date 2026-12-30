@@ -7336,6 +7336,13 @@ static void LTApplyNativeStretchNow(void) {
         if (v.layer.opacity < 0.05) v.layer.opacity = 1.0f;
         if ([cn containsString:@"CSProminentDisplayView"] || [cn containsString:@"SBFLockScreenDateView"] || [v isKindOfClass:[UIWindow class]]) break;
     }
+    // 确保原生时间标签本身不被历史隐藏标记/日期扫描隐藏
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:tv];
+    while (q.count) {
+        UIView *sub = q.lastObject; [q removeLastObject];
+        if ([sub isKindOfClass:[UILabel class]]) { if (sub.isHidden) sub.hidden = NO; if (sub.alpha < 0.99) sub.alpha = 1.0; }
+        for (UIView *c in sub.subviews) [q addObject:c];
+    }
     LTNApplyToTimeView(tv);
     LTNGlassSyncOnTimeView(tv);
 }
@@ -8267,10 +8274,10 @@ static void LTPosterBoardWatchdogTick(void) {
 
     @try {
         NSString *ctor = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil];
-        if ([ctor containsString:@"version=v194"]) {
+        if ([ctor containsString:@"version=v195"]) {
             if (!sReportedOK) {
                 sReportedOK = YES;
-                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v194 LockTimePB");
+                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v195 LockTimePB");
             }
             return;
         }
@@ -8304,11 +8311,11 @@ static void LTPosterBoardWatchdogTick(void) {
             sKillRounds++;
             for (NSNumber *pn in pids) {
                 int rc = kill((pid_t)pn.intValue, SIGKILL);
-                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 未加载 v194，已发 SIGKILL pid=%@ rc=%d 第%ld轮", pn, rc, (long)sKillRounds]);
+                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 未加载 v195，已发 SIGKILL pid=%@ rc=%d 第%ld轮", pn, rc, (long)sKillRounds]);
             }
         } else if (now - sLastFailLogAt > 30.0) {
             sLastFailLogAt = now;
-            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v194 ctor，疑似 PosterBoard 未被 ElleKit 注入或过滤未命中（pids=%@）", (long)sKillRounds, pids]);
+            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v195 ctor，疑似 PosterBoard 未被 ElleKit 注入或过滤未命中（pids=%@）", (long)sKillRounds, pids]);
         }
     } @catch (__unused NSException *e) {}
 }
@@ -8324,10 +8331,11 @@ static void LTAttachNativeEditIntegration(void) {
                     .enabled = ^BOOL(void) { return LTUseNativeStretchMode(); },
                     .hght = ^CGFloat(void) { return gShrinkAnimating ? gShrinkAxis : gBTBaseAxis; },
                     .wdth = ^CGFloat(void) { return gBTWidth > 0 ? gBTWidth : 100.0; },
-                    .pointSize = ^CGFloat(void) { return gBTSize > 0 ? gBTSize : 100.0; },
+                    .pointSize = ^CGFloat(void) { return 0.0; }, // 195：沿用原生 prominent 字号，原生 frame 不偏移
                     .wght = ^CGFloat(void) { return gBTWeight > 0 ? gBTWeight : 400.0; },
-                    .glassEnabled = ^BOOL(void) { return gLTGlassEnabled; },
-                    .glassStrength = ^CGFloat(void) { return gLTGlassStrength; }
+                    .glassEnabled = ^BOOL(void) { return NO; },  // 195：用原生颜色修改
+                    .glassStrength = ^CGFloat(void) { return 0.0; },
+                    .onNativeWeight = ^(CGFloat w) { if (w >= 1.0 && w <= 1000.0) gBTWeight = w; }
                 }, ^(NSString *msg) { writeLog(msg); });
                 LTNInstallHooks();
             }
@@ -8396,12 +8404,12 @@ static void LTAttachNativeEditIntegration(void) {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v194 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
-            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v194（普通 respring 不重启 PosterBoard 时此处会提示）
+            writeLog(@"[NATIVE-EDIT] v195 原生编辑联动装配完成（原生UILabel axs66拉长+右下角弯钩把手+原生色滑杆玻璃强度，零自绘时钟）");
+            // 诊断：检查 PosterBoard 侧 LockTimePB.ctor 是否为 v195（普通 respring 不重启 PosterBoard 时此处会提示）
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 NSString *pbMark = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil] ?: @"";
-                if ([pbMark containsString:@"version=v194"]) {
-                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v194 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
+                if ([pbMark containsString:@"version=v195"]) {
+                    writeLog([NSString stringWithFormat:@"[PB-CHECK] PosterBoard 已加载新版 LockTimePB v195 (%@)", [pbMark componentsSeparatedByString:@"\n"].count > 2 ? [[pbMark componentsSeparatedByString:@"\n"] objectAtIndex:2] : @""]);
                 } else {
                     writeLog(@"[PB-CHECK] 警告：PosterBoard 尚未加载新版 LockTimePB（若仅 respring 可能仍未拉起 PosterBoard，请打开一次锁屏或手动 killall PosterBoard）");
                 }
@@ -8956,30 +8964,38 @@ static BOOL gDateRestoring = NO;
 // 因此恢复 v48 的容器级无条件隐藏：若按文本条件放行，首帧容器 text 尚未挂载时
 // 会显示 0.1s 再被轮询隐藏（v61 闪显根因）；日期星期的恢复由 CSProminentSubtitleDateView
 // hook（gDateWeekEnabled 条件）独立负责，不受此处影响。
+static BOOL LTPromptHookSkipSelf(UIView *v) {
+    NSString *cn = NSStringFromClass([v class]) ?: @"";
+    if ([cn isEqualToString:@"CSProminentTimeView"] || [cn isEqualToString:@"CSProminentSubtitleDateView"]) return YES;
+    Class tvC = NSClassFromString(@"CSProminentTimeView");
+    if (tvC && [v isKindOfClass:tvC]) return YES;
+    return NO;
+}
 %hook CSProminentTextElementView
 - (void)setHidden:(BOOL)hidden {
+    if (LTPromptHookSkipSelf((UIView *)self)) { %orig; return; }
     if (prefEnabled()) { hidden = YES; }
     %orig;
 }
 - (void)willMoveToWindow:(UIWindow *)newWindow {
     %orig;
-    if (prefEnabled()) [(UIView *)self setHidden:YES];
+    if (prefEnabled() && !LTPromptHookSkipSelf((UIView *)self)) [(UIView *)self setHidden:YES];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     %orig;
-    if (prefEnabled()) [(UIView *)self setHidden:YES];
+    if (prefEnabled() && !LTPromptHookSkipSelf((UIView *)self)) [(UIView *)self setHidden:YES];
 }
 - (void)didMoveToWindow {
     %orig;
-    if (prefEnabled()) [(UIView *)self setHidden:YES];
+    if (prefEnabled() && !LTPromptHookSkipSelf((UIView *)self)) [(UIView *)self setHidden:YES];
 }
 - (void)layoutSubviews {
     %orig;
-    if (prefEnabled()) [(UIView *)self setHidden:YES];
+    if (prefEnabled() && !LTPromptHookSkipSelf((UIView *)self)) [(UIView *)self setHidden:YES];
 }
 - (void)didAddSubview:(UIView *)subview {
     %orig;
-    if (prefEnabled()) [(UIView *)self setHidden:YES];
+    if (prefEnabled() && !LTPromptHookSkipSelf((UIView *)self)) [(UIView *)self setHidden:YES];
 }
 %end
 
@@ -9791,7 +9807,7 @@ static int ltAcquireSingletonLock(void) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
         NSString *mark = [NSString stringWithFormat:
-            @"version=v194\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            @"version=v195\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
             [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
         [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chmod("/var/mobile/LockTime.ctor", 0666);
@@ -9802,7 +9818,7 @@ static int ltAcquireSingletonLock(void) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime 已加载 v194（时间1/时间2 合并版，iOS17 nathanlr rootless 原生字体拉长）");
+    writeLog(@"LockTime 已加载 v195（时间1/时间2 合并版，iOS17 nathanlr rootless 原生字体拉长）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); LTAttachNativeEditIntegration(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),

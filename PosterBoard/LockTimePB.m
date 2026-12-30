@@ -1,5 +1,5 @@
 //
-// LockTimePB.m —— 漾时 LockTime v194 PosterBoard 原生编辑联动模块（原生字体拉长+原生色滑杆改玻璃强度，无自绘时钟）
+// LockTimePB.m —— 漾时 LockTime v195 PosterBoard 原生编辑联动模块（原生字体拉长+原生色滑杆改玻璃强度，无自绘时钟）
 // 仅注入 com.apple.PosterBoard（配套 LockTimePB.plist）。
 // 纯 runtime 方法替换（method_setImplementation / class_addMethod），不链接 CydiaSubstrate / libellekit。
 //
@@ -1296,67 +1296,190 @@ static UISlider *PBFindBottomNativeColorSlider(UIView *vcView, UIView *dotRow, U
     return best;
 }
 
-// ===================== 192：原生底部颜色渐变滑杆原位接管（不隐藏原生行、不插自绘行） =====================
-static void PBSetNativeGlassSliderValue(UISlider *s, CGFloat val) {
-    if (!s) return;
-    sPBSettingGlassSliderValue = YES;
-    s.value = (float)val;
-    sPBSettingGlassSliderValue = NO;
-}
+// ===================== 195：底部原生色滑杆 PREditingColorSlider 原位接管为“原生拉长短” =====================
+// 原生事实（PosterKit 私有头实证）：
+//   - PREditingColorPickerComponentViewController.sliderView 类型是 PREditingColorSlider（继承 UIControl，不是 UISlider！）
+//   - value 是 double 0.0~1.0；thumbViewDidPan:/didTapTrackView:/_setSliderValue: 内部会改 currentColor 并发事件给 colorSliderDidUpdateColor:
+//   - 原生粗细滑杆是 PREditingFontPickerComponentViewController.fontWeightSlider（PRFontWeightSlider，UISlider 子类）——完全不动它！
+static const void *kPBStretchStartValKey = &kPBStretchStartValKey;
+static const void *kPBStretchAnchorXKey = &kPBStretchAnchorXKey;
 
-static void PBNativeGlassSliderApplyValue(UISlider *s, CGFloat pct, BOOL touchUp) {
-    if (!s) return;
-    pct = MAX(0.0, MIN(100.0, round(pct)));
-    gPBGlassStrength = pct;
-    gPBGlassEnabled = (pct > 0.5);
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    BOOL shouldPost = touchUp || (now - gPBLastGlassPostAt >= 0.12);
-    if (shouldPost) gPBLastGlassPostAt = now;
-    PBMergePrefs(@{ @"GlassStrength": @((NSInteger)pct), @"GlassEnabled": @(gPBGlassEnabled ? 1 : 0) }, shouldPost);
-
-    UIView *host = gPBLabelHost;
-    UIView *tv = host ? PBFindProminentTimeViewInHost(host) : nil;
-    if (!tv && gPBRootVC && gPBRootVC.isViewLoaded) tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
-    if (tv) LTNGlassSyncOnTimeView(tv);
-    if (touchUp) PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] 原生色滑杆改玻璃强度 touchUp value=%.1f -> strength=%.0f", (double)s.value, pct]);
-}
-
+static IMP sPBOrigCSSetValue = NULL;
+static IMP sPBOrigCSSetSliderValue = NULL;
+static IMP sPBOrigCSUpdateColor = NULL;
+static IMP sPBOrigCSPan = NULL;
+static IMP sPBOrigCSTap = NULL;
+static IMP sPBOrigCPColorSliderUpdate = NULL;
 static IMP sPBOrigUISliderSetValue = NULL;
 static IMP sPBOrigUISliderSetValueAnim = NULL;
 static IMP sPBOrigControlSendActions = NULL;
 
-static void PBH_UISliderSetValue(id self, SEL _cmd, float value) {
-    // 非拖动状态下，原生样式引擎尝试把颜色 alpha(0~1) 写回滑杆 -> 拦截，保持玻璃强度位置
-    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue &&
-        !((UISlider *)self).isTracking && value >= -0.01 && value <= 1.001) {
+static CGFloat PBStretchSliderValueOf(UIView *s) {
+    if (!s) return 0.0;
+    id v = PBKVC(s, @"value");
+    if (v && [v respondsToSelector:@selector(doubleValue)]) return [v doubleValue];
+    return 0.0;
+}
+
+static void PBSetStretchSliderPos(UIView *s, CGFloat val01) {
+    if (!s) return;
+    val01 = MAX(0.0, MIN(1.0, val01));
+    sPBSettingGlassSliderValue = YES;
+    @try {
+        if (sPBOrigCSSetValue && objc_getAssociatedObject(s, kPBNativeGlassTagKey)) {
+            ((void (*)(id, SEL, double))sPBOrigCSSetValue)(s, @selector(setValue:), val01);
+        } else {
+            [s setValue:@(val01) forKey:@"value"];
+        }
+        if ([s respondsToSelector:NSSelectorFromString(@"layoutThumbView")]) {
+            ((void (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"layoutThumbView"));
+        }
+    } @catch (__unused NSException *e) {}
+    sPBSettingGlassSliderValue = NO;
+}
+
+static void PBStretchApplyHGHT(UIView *s, CGFloat hght, BOOL touchUp, NSString *why) {
+    hght = MAX(100.0, MIN(500.0, round(hght)));
+    gPBHght = hght;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    BOOL shouldPost = touchUp || (now - gPBLastGlassPostAt >= 0.15);
+    if (shouldPost) gPBLastGlassPostAt = now;
+    PBMergePrefs(@{ @"BTHeight": @((NSInteger)lround(hght)) }, shouldPost);
+    if (gPBSessionActive && gPBSelectedFontIdx == 0) {
+        PBApplyPBTime2FontAndLayout();
+    }
+    static NSTimeInterval sLastStretchLog = 0.0;
+    if (touchUp || now - sLastStretchLog >= 0.5) {
+        sLastStretchLog = now;
+        PBLog([NSString stringWithFormat:@"[STRETCH-SLIDER] 拉长短应用 why=%@ pos=%.3f HGHT=%.0f touchUp=%d",
+               why ?: @"", PBStretchSliderValueOf(s), gPBHght, touchUp]);
+    }
+}
+
+static CGFloat PBStretchTrackWidth(UIView *s) {
+    CGFloat w = 0.0;
+    @try {
+        id tl = PBKVC(s, @"trackLayer");
+        if ([tl isKindOfClass:[CALayer class]]) w = [(CALayer *)tl bounds].size.width;
+    } @catch (__unused NSException *e) {}
+    if (w < 20.0 && s.superview) w = s.superview.bounds.size.width;
+    if (w < 20.0) w = s.bounds.size.width;
+    if (w < 20.0) w = 200.0;
+    return w;
+}
+
+static void PBStretchFromPan(UIView *self, UIPanGestureRecognizer *pan, BOOL isEnded) {
+    CGFloat startV = 0.0, anchorX = 0.0;
+    if (!isEnded) {
+        NSNumber *sv = objc_getAssociatedObject(self, kPBStretchStartValKey);
+        NSNumber *ax = objc_getAssociatedObject(self, kPBStretchAnchorXKey);
+        if (!sv || !ax) {
+            startV = PBStretchSliderValueOf(self);
+            CGPoint loc = pan ? [pan locationInView:self.superview] : CGPointMake(startV * PBStretchTrackWidth(self), 0);
+            anchorX = loc.x;
+            objc_setAssociatedObject(self, kPBStretchStartValKey, @(startV), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, kPBStretchAnchorXKey, @(anchorX), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            startV = sv.doubleValue;
+            anchorX = ax.doubleValue;
+        }
+        CGPoint loc2 = pan ? [pan locationInView:self.superview] : CGPointMake(anchorX, 0);
+        CGFloat dx = loc2.x - anchorX;
+        CGFloat v = MAX(0.0, MIN(1.0, startV + dx / PBStretchTrackWidth(self)));
+        PBSetStretchSliderPos(self, v);
+        PBStretchApplyHGHT(self, 100.0 + v * 400.0, NO, @"pan");
+    } else {
+        CGFloat v = PBStretchSliderValueOf(self);
+        PBStretchApplyHGHT(self, 100.0 + v * 400.0, YES, @"touchUp");
+        objc_setAssociatedObject(self, kPBStretchStartValKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, kPBStretchAnchorXKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void PBH_CSliderSetValue(id self, SEL _cmd, double value) {
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue) {
+        return; // 拦截颜色 alpha 写回，保持拉长短位置
+    }
+    if (sPBOrigCSSetValue) ((void (*)(id, SEL, double))sPBOrigCSSetValue)(self, _cmd, value);
+}
+static void PBH_CSliderSetSliderValue(id self, SEL _cmd, double value) {
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue) {
         return;
     }
+    if (sPBOrigCSSetSliderValue) ((void (*)(id, SEL, double))sPBOrigCSSetSliderValue)(self, _cmd, value);
+}
+static void PBH_CSliderUpdateColor(id self, SEL _cmd) {
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey)) return; // 不随拉长短位置改颜色
+    if (sPBOrigCSUpdateColor) ((void (*)(id, SEL))sPBOrigCSUpdateColor)(self, _cmd);
+}
+static void PBH_CSliderPan(id self, SEL _cmd, UIPanGestureRecognizer *pan) {
+    if (!objc_getAssociatedObject(self, kPBNativeGlassTagKey)) {
+        if (sPBOrigCSPan) ((void (*)(id, SEL, id))sPBOrigCSPan)(self, _cmd, pan);
+        return;
+    }
+    UIPanGestureRecognizer *p = pan;
+    if (!p) { id pv = PBKVC(self, @"panGesture"); if ([pv isKindOfClass:[UIPanGestureRecognizer class]]) p = (UIPanGestureRecognizer *)pv; }
+    if (!p) return;
+    UIGestureRecognizerState st = p.state;
+    if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled || st == UIGestureRecognizerStateFailed) {
+        PBStretchFromPan((UIView *)self, p, YES);
+    } else if (st == UIGestureRecognizerStateBegan || st == UIGestureRecognizerStateChanged) {
+        PBStretchFromPan((UIView *)self, p, NO);
+    }
+}
+static void PBH_CSliderTap(id self, SEL _cmd, UITapGestureRecognizer *tg) {
+    if (!objc_getAssociatedObject(self, kPBNativeGlassTagKey)) {
+        if (sPBOrigCSTap) ((void (*)(id, SEL, id))sPBOrigCSTap)(self, _cmd, tg);
+        return;
+    }
+    UITapGestureRecognizer *t = tg;
+    if (!t) { id tv = PBKVC(self, @"tapGesture"); if ([tv isKindOfClass:[UITapGestureRecognizer class]]) t = (UITapGestureRecognizer *)tv; }
+    if (!t) return;
+    CGPoint loc = [t locationInView:(UIView *)self];
+    CGFloat w = PBStretchTrackWidth((UIView *)self);
+    CGFloat v = MAX(0.0, MIN(1.0, loc.x / w));
+    PBSetStretchSliderPos((UIView *)self, v);
+    PBStretchApplyHGHT((UIView *)self, 100.0 + v * 400.0, YES, @"tap");
+}
+static void PBH_CPColorSliderDidUpdateColor(id self, SEL _cmd, id slider) {
+    if ([slider isKindOfClass:[NSObject class]] && objc_getAssociatedObject(slider, kPBNativeGlassTagKey)) {
+        static NSTimeInterval sLastBlockColorLog = 0.0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - sLastBlockColorLog > 1.0) {
+            sLastBlockColorLog = now;
+            PBLog(@"[STRETCH-SLIDER] 已拦截底部拉长短滑杆的原生改色回调（原生颜色不受影响）");
+        }
+        return;
+    }
+    if (sPBOrigCPColorSliderUpdate) ((void (*)(id, SEL, id))sPBOrigCPColorSliderUpdate)(self, _cmd, slider);
+}
+
+// UISlider 全局 hook 仅保留兜底：不标记任何 UISlider（粗细滑杆 PRFontWeightSlider 完全原生）
+static void PBH_UISliderSetValue(id self, SEL _cmd, float value) {
     if (sPBOrigUISliderSetValue) ((void (*)(id, SEL, float))sPBOrigUISliderSetValue)(self, _cmd, value);
 }
-
 static void PBH_UISliderSetValueAnimated(id self, SEL _cmd, float value, BOOL animated) {
-    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && !sPBSettingGlassSliderValue &&
-        !((UISlider *)self).isTracking && value >= -0.01 && value <= 1.001) {
-        return;
-    }
     if (sPBOrigUISliderSetValueAnim) ((void (*)(id, SEL, float, BOOL))sPBOrigUISliderSetValueAnim)(self, _cmd, value, animated);
 }
-
 static void PBH_UIControlSendActions(id self, SEL _cmd, UIControlEvents controlEvents) {
-    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey) && [self isKindOfClass:[UISlider class]]) {
-        UISlider *s = (UISlider *)self;
-        if (controlEvents & UIControlEventValueChanged) {
-            PBNativeGlassSliderApplyValue(s, (CGFloat)s.value, NO);
-        }
-        // 剥离原生改色事件的 ValueChanged / TouchUpInside / TouchUpOutside，原生改色 target 100% 收不到
+    // 若拉长短滑杆内部发出改色事件，剥掉 ValueChanged/TouchUp 阻断原生改色 target
+    if (objc_getAssociatedObject(self, kPBNativeGlassTagKey)) {
         UIControlEvents pass = controlEvents & ~(UIControlEventValueChanged | UIControlEventTouchUpInside | UIControlEventTouchUpOutside);
-        if ((controlEvents & UIControlEventTouchUpInside) || (controlEvents & UIControlEventTouchUpOutside)) {
-            PBNativeGlassSliderApplyValue(s, (CGFloat)s.value, YES);
-        }
         if (pass != 0 && sPBOrigControlSendActions) ((void (*)(id, SEL, UIControlEvents))sPBOrigControlSendActions)(self, _cmd, pass);
         return;
     }
     if (sPBOrigControlSendActions) ((void (*)(id, SEL, UIControlEvents))sPBOrigControlSendActions)(self, _cmd, controlEvents);
+}
+
+static UIView *PBFindColorSliderInView(UIView *root) {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        if ([NSStringFromClass([v class]) isEqualToString:@"PREditingColorSlider"]) return v;
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return nil;
 }
 
 static void PBColorPickerLayout(UIViewController *vc) {
@@ -1371,70 +1494,28 @@ static void PBColorPickerLayout(UIViewController *vc) {
 
         UIView *rootScan = stack ? (UIView *)stack : vc.view;
         UIView *dotRow = PBFindDotRowInside(rootScan, NULL);
-        if (!dotRow) return;
 
-        // 1) 彩虹渐变圆点
+        // 1) 用原生颜色修改：移除我们自插的彩虹圆点，不往原生色点行插任何按钮；原生色点行与原生彩虹色盘 100% 原生工作
         UIButton *rainbowBtn = objc_getAssociatedObject(vc, kPBRainbowBtnKey);
-        CGFloat swatchSize = 28.0;
-        for (UIView *s in dotRow.subviews) {
-            if (s.isHidden || [s isKindOfClass:[UIStackView class]] || s.tag == 0x5241494E) continue;
-            if (s.frame.size.width >= 18.0 && s.frame.size.width <= 46.0) { swatchSize = s.frame.size.width; break; }
-        }
-        if (!rainbowBtn) {
-            rainbowBtn = PBCreateRainbowDotButton(swatchSize);
-            rainbowBtn.tag = 0x5241494E;
-            for (CAGradientLayer *sub in rainbowBtn.layer.sublayers) {
-                if ([sub isKindOfClass:[CAGradientLayer class]]) sub.frame = CGRectMake(0, 0, swatchSize, swatchSize);
-            }
-            objc_setAssociatedObject(vc, kPBRainbowBtnKey, rainbowBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        rainbowBtn.layer.cornerRadius = swatchSize * 0.5;
-        for (CALayer *sub in rainbowBtn.layer.sublayers) {
-            if ([sub isKindOfClass:[CAGradientLayer class]]) {
-                sub.frame = CGRectMake(0, 0, swatchSize, swatchSize);
-                sub.cornerRadius = swatchSize * 0.5;
-            }
+        if (rainbowBtn && rainbowBtn.superview) [rainbowBtn removeFromSuperview];
+        objc_setAssociatedObject(vc, kPBRainbowBtnKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSMutableArray<UIView *> *dotScan = [NSMutableArray arrayWithObject:vc.view];
+        while (dotScan.count) {
+            UIView *v = dotScan.lastObject; [dotScan removeLastObject];
+            if (v.tag == 0x5241494E && v != dotRow) { [v removeFromSuperview]; continue; }
+            for (UIView *sub in v.subviews) [dotScan addObject:sub];
         }
 
-        UIStackView *innerDotStack = nil;
-        if ([dotRow isKindOfClass:[UIStackView class]]) innerDotStack = (UIStackView *)dotRow;
-        else for (UIView *s in dotRow.subviews) if ([s isKindOfClass:[UIStackView class]]) { innerDotStack = (UIStackView *)s; break; }
-
-        NSInteger dotArrIdx = NSNotFound;
-        UIView *dotArrView = nil;
-        if (stack) {
-            NSArray<UIView *> *arr = stack.arrangedSubviews;
-            for (NSInteger i = 0; i < (NSInteger)arr.count; i++) {
-                if (PBViewContainsView(arr[i], dotRow)) { dotArrIdx = i; dotArrView = arr[i]; break; }
-            }
-        }
-
-        if (innerDotStack) {
-            if (rainbowBtn.superview != innerDotStack) {
-                for (NSLayoutConstraint *c in [rainbowBtn.constraints copy]) {
-                    if (c.firstAttribute == NSLayoutAttributeWidth || c.firstAttribute == NSLayoutAttributeHeight) [rainbowBtn removeConstraint:c];
-                }
-                [rainbowBtn.widthAnchor constraintEqualToConstant:swatchSize].active = YES;
-                [rainbowBtn.heightAnchor constraintEqualToConstant:swatchSize].active = YES;
-                NSInteger idx = MIN(2, (NSInteger)innerDotStack.arrangedSubviews.count);
-                [innerDotStack insertArrangedSubview:rainbowBtn atIndex:idx];
-                PBLog([NSString stringWithFormat:@"[GRADIENT] 彩虹圆点已插入色点 stack index=%ld swatch=%.1f", (long)idx, swatchSize]);
-            }
+        // 2) 底部原生色滑杆（PREditingColorSlider）原位接管为“原生拉长短”
+        UIView *cs = nil;
+        id slObj = PBKVC(vc, @"sliderView");
+        if ([slObj isKindOfClass:[UIView class]] && [NSStringFromClass([slObj class]) isEqualToString:@"PREditingColorSlider"]) {
+            cs = (UIView *)slObj;
         } else {
-            if (rainbowBtn.superview != dotRow) [dotRow addSubview:rainbowBtn];
-            rainbowBtn.frame = CGRectMake(swatchSize * 2 + 16.0, 0, swatchSize, swatchSize);
+            cs = PBFindColorSliderInView(vc.view);
         }
+        if (!cs || ![cs isDescendantOfView:vc.view]) return;
 
-        // 2) 192：原生底部颜色渐变滑杆“原位保留”并接管为玻璃强度（不隐藏原生行、不插入自绘行、不改面板布局）
-        UISlider *nativeColorSlider = objc_getAssociatedObject(vc, kPBNativeSliderCacheKey);
-        if (nativeColorSlider && (!nativeColorSlider.window || ![nativeColorSlider isDescendantOfView:vc.view])) nativeColorSlider = nil;
-        if (!nativeColorSlider) {
-            nativeColorSlider = PBFindBottomNativeColorSlider(vc.view, dotRow, stack);
-            if (nativeColorSlider) objc_setAssociatedObject(vc, kPBNativeSliderCacheKey, nativeColorSlider, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        if (!nativeColorSlider) return;
-
-        // 若旧版在同一进程里插过自绘行则移除（192 新进程不会出现，双保险）
         UIView *oldRow = objc_getAssociatedObject(vc, kPBGlassRowAssocKey);
         if (oldRow && oldRow.superview) {
             if (stack && [stack.arrangedSubviews containsObject:oldRow]) [stack removeArrangedSubview:oldRow];
@@ -1442,58 +1523,40 @@ static void PBColorPickerLayout(UIViewController *vc) {
         }
 
         [UIView performWithoutAnimation:^{
-            nativeColorSlider.hidden = NO;
-            nativeColorSlider.alpha = 1.0;
-            nativeColorSlider.enabled = YES;
-            nativeColorSlider.userInteractionEnabled = YES;
-            nativeColorSlider.continuous = YES;
-            if (nativeColorSlider.minimumValue > 0.0 || nativeColorSlider.maximumValue < 99.0) {
-                nativeColorSlider.minimumValue = 0.0f;
-                nativeColorSlider.maximumValue = 100.0f;
-            }
-            if (nativeColorSlider.minimumValue != 0.0f || nativeColorSlider.maximumValue != 100.0f) {
-                nativeColorSlider.minimumValue = 0.0f;
-                nativeColorSlider.maximumValue = 100.0f;
-            }
-
-            // 找到原生滑杆所在的 arrangedSubview 行容器，确保它不被折叠/隐藏
+            cs.hidden = NO;
+            cs.alpha = 1.0;
+            cs.userInteractionEnabled = YES;
             if (stack) {
                 for (UIView *arr in stack.arrangedSubviews) {
-                    if (arr != dotArrView && PBViewContainsView(arr, nativeColorSlider)) {
-                        if (arr.hidden) arr.hidden = NO;
-                        break;
-                    }
+                    if (PBViewContainsView(arr, cs)) { if (arr.hidden) arr.hidden = NO; break; }
                 }
             }
-
-            objc_setAssociatedObject(nativeColorSlider, kPBNativeGlassTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            BOOL inited = [objc_getAssociatedObject(nativeColorSlider, kPBNativeGlassInitKey) boolValue];
-            NSDictionary *prefs = PBReadPrefs();
-            CGFloat prefStrength = PBNum(prefs, @"GlassStrength", gPBGlassStrength);
+            objc_setAssociatedObject(cs, kPBNativeGlassTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            BOOL inited = [objc_getAssociatedObject(cs, kPBNativeGlassInitKey) boolValue];
+            CGFloat curPct = PBStretchSliderValueOf(cs);
+            CGFloat wantPct = MAX(0.0, MIN(1.0, (gPBHght - 100.0) / 400.0));
             if (!inited) {
-                gPBGlassStrength = MAX(0.0, MIN(100.0, prefStrength));
-                gPBGlassEnabled = (PBNum(prefs, @"GlassEnabled", 0.0) > 0.5);
-                PBSetNativeGlassSliderValue(nativeColorSlider, gPBGlassStrength);
-                objc_setAssociatedObject(nativeColorSlider, kPBNativeGlassInitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            } else if (!nativeColorSlider.isTracking && !sPBSettingGlassSliderValue) {
-                CGFloat curVal = nativeColorSlider.value;
-                // 若非跟踪态滑杆被系统改成 0~1 颜色 alpha 或偏离我们的玻璃值，拉回当前玻璃强度
-                if (fabs(curVal - gPBGlassStrength) > 0.8) {
-                    PBSetNativeGlassSliderValue(nativeColorSlider, gPBGlassStrength);
-                }
+                PBSetStretchSliderPos(cs, wantPct);
+                objc_setAssociatedObject(cs, kPBNativeGlassInitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else if (!cs.isTracking && !sPBSettingGlassSliderValue) {
+                if (fabs(curPct - wantPct) > 0.01) PBSetStretchSliderPos(cs, wantPct);
             }
         }];
-        if (gPBSelectedFontIdx == 0) { UIView *tvG = gPBLabelHost ? PBFindProminentTimeViewInHost(gPBLabelHost) : nil; if (!tvG && gPBRootVC) tvG = PBFindProminentTimeViewInHost(gPBRootVC.view); if (tvG) LTNGlassSyncOnTimeView(tvG); }
+        if (gPBSelectedFontIdx == 0) {
+            UIView *tv = gPBLabelHost ? PBFindProminentTimeViewInHost(gPBLabelHost) : nil;
+            if (!tv && gPBRootVC) tv = PBFindProminentTimeViewInHost(gPBRootVC.view);
+            if (tv) LTNGlassSyncOnTimeView(tv);
+        }
 
         static NSTimeInterval sLastPanelLog = 0.0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - sLastPanelLog > 4.0) {
             sLastPanelLog = now;
-            PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 原生色滑杆原位接管成功(改玻璃强度不改色) slider=%@ value=%.1f sup=%@",
-                  NSStringFromClass([nativeColorSlider class]), nativeColorSlider.value, NSStringFromClass([nativeColorSlider.superview class])]);
+            PBLog([NSString stringWithFormat:@"[STRETCH-SLIDER] PB 底部原生色滑杆原位接管为拉长短(原生颜色/粗细走原生) class=%@ value=%.3f HGHT=%.0f dotRow=%d",
+                  NSStringFromClass([cs class]), PBStretchSliderValueOf(cs), gPBHght, dotRow != nil]);
         }
     } @catch (__unused NSException *e) {
-        PBLog([NSString stringWithFormat:@"[GLASS-SLIDER] PB 布局异常：%@", e]);
+        PBLog([NSString stringWithFormat:@"[STRETCH-SLIDER] PB 布局异常：%@", e]);
     }
 }
 
@@ -2009,24 +2072,40 @@ static void PBInstallHooks(void) {
         PBHook(cpCls, @selector(viewDidLayoutSubviews), (IMP)PBH_ColorPickerDidLayout, &sPBColorPickerDidLayout);
     }
 
-    // 192：原生色滑杆原位接管所需的全局安全 hook（只拦截标记 slider）
+    // 195：底部原生色滑杆 PREditingColorSlider 原位接管为“拉长短”，原生粗细滑杆完全不动
     PBHook([UISlider class], @selector(setValue:), (IMP)PBH_UISliderSetValue, &sPBOrigUISliderSetValue);
     PBHook([UISlider class], NSSelectorFromString(@"setValue:animated:"), (IMP)PBH_UISliderSetValueAnimated, &sPBOrigUISliderSetValueAnim);
     PBHook([UIControl class], @selector(sendActionsForControlEvents:), (IMP)PBH_UIControlSendActions, &sPBOrigControlSendActions);
+    Class csCls = NSClassFromString(@"PREditingColorSlider");
+    if (csCls) {
+        PBHook(csCls, @selector(setValue:), (IMP)PBH_CSliderSetValue, &sPBOrigCSSetValue);
+        PBHook(csCls, NSSelectorFromString(@"_setSliderValue:"), (IMP)PBH_CSliderSetSliderValue, &sPBOrigCSSetSliderValue);
+        PBHook(csCls, NSSelectorFromString(@"updateCurrentColorForCurrentValue"), (IMP)PBH_CSliderUpdateColor, &sPBOrigCSUpdateColor);
+        PBHook(csCls, NSSelectorFromString(@"thumbViewDidPan:"), (IMP)PBH_CSliderPan, &sPBOrigCSPan);
+        PBHook(csCls, NSSelectorFromString(@"didTapTrackView:"), (IMP)PBH_CSliderTap, &sPBOrigCSTap);
+    }
+    if (cpCls) {
+        PBHook(cpCls, NSSelectorFromString(@"colorSliderDidUpdateColor:"), (IMP)PBH_CPColorSliderDidUpdateColor, &sPBOrigCPColorSliderUpdate);
+    }
 
-    // 共享原生字体拉长 + 原生 label 玻璃模块
+    // 共享原生字体源头映射模块（195：原生字号 + 原生 wght 权重映射 + HGHT 拉长；原生颜色直通）
     LTNSetProviders((LTNProviderBlocks){
         .enabled = ^BOOL(void) { return gPBSessionActive && gPBSelectedFontIdx == 0; },
         .hght = ^CGFloat(void) { return gPBHght; },
         .wdth = ^CGFloat(void) { return gPBWidthAxis > 0 ? gPBWidthAxis : 100.0; },
-        .pointSize = ^CGFloat(void) { return gPBFontSize > 0 ? gPBFontSize : 100.0; },
+        .pointSize = ^CGFloat(void) { return 0.0; },
         .wght = ^CGFloat(void) { return gPBWeight > 0 ? gPBWeight : 400.0; },
-        .glassEnabled = ^BOOL(void) { return gPBGlassEnabled && gPBSelectedFontIdx == 0; },
-        .glassStrength = ^CGFloat(void) { return gPBGlassStrength / 100.0; }
+        .glassEnabled = ^BOOL(void) { return NO; },
+        .glassStrength = ^CGFloat(void) { return 0.0; },
+        .onNativeWeight = ^(CGFloat w) {
+            if (w >= 1.0 && w <= 1000.0 && fabs(w - gPBWeight) >= 1.0) {
+                gPBWeight = w;
+            }
+        }
     }, ^(NSString *msg) { PBLog(msg); });
     LTNInstallHooks();
 
-    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard v194 hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d sliderSetV=%d sliderAnimV=%d ctrlSend=%d",
+    PBLog([NSString stringWithFormat:@"[INIT] PosterBoard v195 hook 安装完成 rootCls=%d dispCls=%d tvCls=%d pdcCls=%d cpCls=%d sliderSetV=%d sliderAnimV=%d ctrlSend=%d",
           rootCls != nil, dispCls != nil, tvCls != nil, pdcCls != nil, cpCls != nil,
           sPBOrigUISliderSetValue != NULL, sPBOrigUISliderSetValueAnim != NULL, sPBOrigControlSendActions != NULL]);
 }
@@ -2049,7 +2128,7 @@ static void LockTimePBConstructor(void) {
             Dl_info info;
             NSString *selfPath = @"(unknown)";
             if (dladdr((void *)&LockTimePBConstructor, &info) && info.dli_fname) selfPath = [NSString stringWithUTF8String:info.dli_fname];
-            NSString *mark = [NSString stringWithFormat:@"version=v194\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            NSString *mark = [NSString stringWithFormat:@"version=v195\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
                               [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
             [mark writeToFile:@"/var/mobile/LockTimePB.ctor" atomically:YES encoding:NSUTF8StringEncoding error:nil];
             chmod("/var/mobile/LockTimePB.ctor", 0666);
@@ -2064,7 +2143,7 @@ static void LockTimePBConstructor(void) {
             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), (uint64_t)(0.25 * NSEC_PER_SEC), (uint64_t)(0.05 * NSEC_PER_SEC));
             dispatch_source_set_event_handler(timer, ^{ PBPollTick(); });
             dispatch_resume(timer);
-            PBLog(@"LockTimePB 已加载并启动定时巡检（v194 原生字体拉长+原生色滑杆玻璃强度+把手）");
+            PBLog(@"LockTimePB 已加载并启动定时巡检（v195 原生字体拉长+原生字体映射+原生颜色/粗细/拉长短）");
         });
     }
 }

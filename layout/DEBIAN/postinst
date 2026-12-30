@@ -37,7 +37,7 @@ copy_atomic() {
     if [ "$src" -ef "$dstdir/$bn" ] 2>/dev/null; then
         return 0
     fi
-    tmp="$dstdir/.${bn}.lt194.$$"
+    tmp="$dstdir/.${bn}.lt195.$$"
     rm -f "$tmp" 2>/dev/null || true
     if cp "$src" "$tmp" 2>/dev/null; then
         case "$bn" in
@@ -148,7 +148,7 @@ done
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
-# 5) 194 核心修复：自动退出 ElleKit 安全模式（清掉 /var/mobile/.eksafemode）。
+# 5) 195 核心修复：自动退出 ElleKit 安全模式（清掉 /var/mobile/.eksafemode）。
 #    来源：ElleKit 官方源码 tealbathingsuit/ellekit：
 #      - MobileSafety.dylib 在 SpringBoard 崩溃（SIGBUS/SIGSEGV 等）时写入 /var/mobile/.eksafemode；
 #      - 只要该文件存在，launchd spawn hook 对所有新进程都不注入 libinjector（SpringBoard 仅注入 MobileSafety 弹窗），
@@ -157,26 +157,34 @@ chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 #    postinst 以 root 运行，可直接删除该标记并触发正常注销，无需用户找弹窗或重启手机。
 SMF="/var/mobile/.eksafemode"
 if [ -f "$SMF" ]; then
-    echo "POSTINST v194: ElleKit safemode marker FOUND content=[$(cat "$SMF" 2>/dev/null)]" >> /var/mobile/LockTime.install.log 2>/dev/null
+    echo "POSTINST v195: ElleKit safemode marker FOUND content=[$(cat "$SMF" 2>/dev/null)]" >> /var/mobile/LockTime.install.log 2>/dev/null
     rm -f "$SMF" 2>/dev/null || true
     if [ ! -e "$SMF" ]; then
-        echo "POSTINST v194: safemode marker removed OK" >> /var/mobile/LockTime.install.log 2>/dev/null
+        echo "POSTINST v195: safemode marker removed OK" >> /var/mobile/LockTime.install.log 2>/dev/null
     else
-        echo "POSTINST v194: safemode marker REMOVE FAILED (check ls)" >> /var/mobile/LockTime.install.log 2>/dev/null
+        echo "POSTINST v195: safemode marker REMOVE FAILED (check ls)" >> /var/mobile/LockTime.install.log 2>/dev/null
         ls -ldO "$SMF" >> /var/mobile/LockTime.install.log 2>&1 || true
     fi
 else
-    echo "POSTINST v194: no ElleKit safemode marker (clean)" >> /var/mobile/LockTime.install.log 2>/dev/null
+    echo "POSTINST v195: no ElleKit safemode marker (clean)" >> /var/mobile/LockTime.install.log 2>/dev/null
 fi
 
 # 诊断：记录 TweakInject 目录现有 dylib 清单（确认其他插件文件状态）
 if [ -n "${TI:-}" ] && [ -d "$TI" ]; then
-    echo "POSTINST v194: TweakInject dylibs:" >> /var/mobile/LockTime.install.log 2>/dev/null
+    echo "POSTINST v195: TweakInject dylibs:" >> /var/mobile/LockTime.install.log 2>/dev/null
     ls -1 "$TI"/*.dylib 2>/dev/null | head -40 >> /var/mobile/LockTime.install.log 2>/dev/null || true
 fi
+echo "POSTINST v195: libinjector exists: $( [ -f "$JBROOT_RESOLVED/usr/lib/ellekit/libinjector.dylib" ] && echo YES || echo NO ) /var/jb -> $(ls -ld /var/jb 2>/dev/null)" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+for cf in /var/mobile/LockTime.ctor /var/mobile/LockTimePB.ctor; do
+    if [ -f "$cf" ]; then
+        echo "POSTINST v195: OLD $cf: $(head -n 3 "$cf" 2>/dev/null | tr '\n' ' ') mtime=$(stat -f%m "$cf" 2>/dev/null || stat -c%Y "$cf" 2>/dev/null)" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+    else
+        echo "POSTINST v195: OLD $cf MISSING" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+    fi
+done
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
-# 6) 194 同步重启 PosterBoard（放在删除 .eksafemode 之后，这样新拉起的 PosterBoard 会被注入 LockTimePB）。
+# 6) 195 同步重启 PosterBoard（放在删除 .eksafemode 之后，这样新拉起的 PosterBoard 会被注入 LockTimePB）。
 rm -f /var/mobile/Library/LockTime.editstate.plist 2>/dev/null || true
 JBROOT_RESOLVED="${JBROOT:-/var/jb}"
 KA=""
@@ -207,7 +215,7 @@ if [ -n "$PSB" ]; then
     done
     PB_LOG_KILL="$PB_LOG_KILL + ps-builtin-kill($PSB)"
 fi
-echo "POSTINST v194: PosterBoard restart attempted ($PB_LOG_KILL)" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+echo "POSTINST v195: PosterBoard restart attempted ($PB_LOG_KILL)" >> /var/mobile/LockTime.install.log 2>/dev/null || true
 
 # 7) 后台延迟 5 秒用 SIGTERM 优雅注销 SpringBoard（给 dpkg 留出收尾时间，避免安装中途崩桌面）。
 #    SIGTERM 而非 -9：SpringBoard 走正常终止流程；即使 MobileSafety 仍挂着，它的 SIGTERM handler 也会再删一次 .eksafemode。
@@ -229,7 +237,7 @@ echo "POSTINST v194: PosterBoard restart attempted ($PB_LOG_KILL)" >> /var/mobil
             esac
         done
     fi
-    echo "POSTINST v194: delayed SpringBoard SIGTERM respring issued" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+    echo "POSTINST v195: delayed SpringBoard SIGTERM respring issued" >> /var/mobile/LockTime.install.log 2>/dev/null || true
 ) >/dev/null 2>&1 &
 
 exit 0

@@ -10,6 +10,8 @@ static void (^sLogBlock)(NSString *) = nil;
 static BOOL sInAdjust = NO;
 static Class sTVClass = nil;
 static Class sSubLabelClasses[32] = {0};
+static IMP sSubOrigFontIMP[32] = {0};
+static IMP sSubOrigAttrIMP[32] = {0};
 static int sSubLabelCount = 0;
 static void LTNEnsureConcreteLabelHooks(Class cls);
 
@@ -173,6 +175,87 @@ static UIFont *LTNMakeFont(CGFloat size, CGFloat hght, CGFloat wdth, CGFloat wgh
 static BOOL LTNIsOurFont(UIFont *f) {
     if (!f || !sAxs66PSName.length) return NO;
     return [f.fontName isEqualToString:sAxs66PSName];
+}
+
+// 195：从原生字体的可变轴属性读取 wght 轴值（1~1000）。原生字体 weight 变化时原生会改这个轴值。
+static CGFloat LTNExtractWghtAxis(UIFont *f) {
+    if (!f) return 0.0;
+    const uint32_t wghtTag = 0x77676874u; // 'wght'
+    @try {
+        if (f.fontDescriptor) {
+            NSDictionary *va = [f.fontDescriptor.fontAttributes objectForKey:UIFontDescriptorVariationAttribute];
+            if ([va isKindOfClass:[NSDictionary class]]) {
+                for (id k in va) {
+                    BOOL hit = NO;
+                    if ([k isKindOfClass:[NSNumber class]]) {
+                        if (([k unsignedIntValue] == wghtTag) || (([k unsignedLongLongValue] & 0xFFFFFFFFULL) == wghtTag)) hit = YES;
+                    } else if ([k isKindOfClass:[NSString class]]) {
+                        if ([(NSString *)k isEqualToString:@"wght"] || [(NSString *)k rangeOfString:@"wght"].location != NSNotFound) hit = YES;
+                    }
+                    if (hit) {
+                        id val = [va objectForKey:k];
+                        if ([val respondsToSelector:@selector(doubleValue)]) {
+                            CGFloat w = [(NSNumber *)val doubleValue];
+                            if (w >= 1.0 && w <= 1000.0) return w;
+                        }
+                    }
+                }
+            }
+        }
+        CTFontRef ct = (__bridge CTFontRef)f;
+        CFDictionaryRef vard = CTFontCopyAttribute(ct, kCTFontVariationAttribute);
+        if (vard) {
+            NSDictionary *nsd = (__bridge NSDictionary *)vard;
+            for (id k in nsd) {
+                BOOL hit = ([k respondsToSelector:@selector(unsignedIntValue)] && [k unsignedIntValue] == wghtTag);
+                if (hit) {
+                    id val = nsd[k];
+                    if ([val respondsToSelector:@selector(doubleValue)]) {
+                        CGFloat w = [val doubleValue];
+                        CFRelease(vard);
+                        if (w >= 1.0 && w <= 1000.0) return w;
+                    }
+                }
+            }
+            CFRelease(vard);
+        }
+    } @catch (__unused NSException *e) {}
+    return 0.0;
+}
+
+static UIFont *LTNMappedFont(UIFont *baseF, UIFont *refF) {
+    if (!baseF && !refF) return nil;
+    CGFloat sz = LTNPointSizeNow();
+    if (sz <= 0.0) sz = (refF && refF.pointSize > 1.0) ? refF.pointSize : (baseF ? baseF.pointSize : 100.0);
+    CGFloat wght = LTNExtractWghtAxis(baseF);
+    if (wght <= 0.0) wght = LTNExtractWghtAxis(refF);
+    if (wght <= 0.0) wght = LTNWGHTNow();
+    if (wght >= 1.0 && wght <= 1000.0 && sP.onNativeWeight) {
+        @try { sP.onNativeWeight(wght); } @catch (__unused NSException *e) {}
+    }
+    UIFont *nf = LTNMakeFont(sz, LTNHGHTNow(), LTNWDTHNow(), wght);
+    return nf ?: refF ?: baseF;
+}
+
+static IMP sOrigLabelSetFont = NULL;
+static IMP sOrigLabelSetAttrText = NULL;
+static IMP LTNOrigIMPForLabel(UILabel *l, BOOL attr) {
+    if (!l) return NULL;
+    Class c = [l class];
+    for (int i = 0; i < sSubLabelCount; i++) {
+        if (sSubLabelClasses[i] == c) return attr ? sSubOrigAttrIMP[i] : sSubOrigFontIMP[i];
+    }
+    return NULL;
+}
+static void LTNCallOrigSetFont(UILabel *l, UIFont *f) {
+    IMP sub = LTNOrigIMPForLabel(l, NO);
+    if (sub) { ((void (*)(id, SEL, UIFont *))sub)(l, @selector(setFont:), f); return; }
+    if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(l, @selector(setFont:), f);
+}
+static void LTNCallOrigSetAttr(UILabel *l, NSAttributedString *a) {
+    IMP sub = LTNOrigIMPForLabel(l, YES);
+    if (sub) { ((void (*)(id, SEL, NSAttributedString *))sub)(l, @selector(setAttributedText:), a); return; }
+    if (sOrigLabelSetAttrText) ((void (*)(id, SEL, NSAttributedString *))sOrigLabelSetAttrText)(l, @selector(setAttributedText:), a);
 }
 
 static CGFloat LTNMeasureInk(UIFont *font, CGFloat *outMinY, CGFloat *outMaxY, NSString *sample) {
@@ -440,7 +523,7 @@ static CGRect LTNGlassRectInLabel(UILabel *label) {
     return CGRectInset(CGRectUnion(tr, label.bounds), -6.0, -6.0);
 }
 
-static void LTNGlassSyncLabelInternal(UILabel *label) {
+static void __attribute__((unused)) LTNGlassSyncLabelInternal(UILabel *label) {
     if (!label) return;
     if (!LTNGlassOnNow()) {
         LTNGlassRemoveLabelInternal(label);
@@ -477,7 +560,7 @@ static void LTNGlassRemoveLabelInternal(UILabel *label) {
     LTNGlassView *glass = objc_getAssociatedObject(label, kLTNGlassViewKey);
     if (glass) { [glass removeFromSuperview]; objc_setAssociatedObject(label, kLTNGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     UIColor *orig = objc_getAssociatedObject(label, kLTNGlassColorKey);
-    if ([orig isKindOfClass:[UIColor class]]) {
+    if ([orig isKindOfClass:[UIColor class]] && (!label.textColor || [label.textColor isEqual:UIColor.clearColor])) {
         sInAdjust = YES;
         label.textColor = orig;
         sInAdjust = NO;
@@ -485,13 +568,9 @@ static void LTNGlassRemoveLabelInternal(UILabel *label) {
 }
 
 void LTNGlassSyncOnTimeView(UIView *tv) {
+    // 195：按用户要求“用原生颜色修改”，不再隐藏原生文字叠玻璃层，原生 textColor 直接绘制
     if (!tv) return;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:tv];
-    while (stack.count) {
-        UIView *v = stack.lastObject; [stack removeLastObject];
-        if ([v isKindOfClass:[UILabel class]]) LTNGlassSyncLabelInternal((UILabel *)v);
-        for (UIView *sub in v.subviews) [stack addObject:sub];
-    }
+    LTNGlassRemoveAllIn(tv);
 }
 
 // ===================== 应用到原生时间视图 / 恢复 =====================
@@ -515,7 +594,7 @@ void LTNApplyToTimeView(UIView *tv) {
                 v.clipsToBounds = NO;
             } else break;
         }
-        CGFloat hght = LTNHGHTNow(), wdth = LTNWDTHNow(), wght = LTNWGHTNow();
+        CGFloat hght = LTNHGHTNow(), wdth = LTNWDTHNow();
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:tv];
         NSMutableArray<UILabel *> *labels = [NSMutableArray array];
         while (stack.count) {
@@ -526,24 +605,22 @@ void LTNApplyToTimeView(UIView *tv) {
             }
             for (UIView *sub in v.subviews) [stack addObject:sub];
         }
-        sInAdjust = YES;
+        BOOL prevAdjAll = sInAdjust; sInAdjust = YES;
         for (UILabel *l in labels) {
             LTNEnsureConcreteLabelHooks([l class]);
             UIFont *origF = LTNOrigFontForLabel(l);
             objc_setAssociatedObject(l, kLTNOrigFontKey, origF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             CGFloat sz = LTNPointSizeNow();
             if (sz <= 0.0) sz = origF.pointSize;
-            UIFont *newF = LTNMakeFont(sz, hght, wdth, wght);
+            UIFont *newF = LTNMappedFont(origF, origF);
             if (!newF) continue;
-            UIFont *appliedF = objc_getAssociatedObject(l, kLTNAppliedFontKey);
-            (void)appliedF;
             if (![l.font isEqual:newF]) {
                 objc_setAssociatedObject(l, kLTNAppliedFontKey, newF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                l.font = newF;
+                LTNCallOrigSetFont(l, newF);
             }
             LTNApplyLabelGeometry(l, origF, newF);
         }
-        sInAdjust = NO;
+        sInAdjust = prevAdjAll;
         LTNGlassSyncOnTimeView(tv);
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         static NSTimeInterval sLastLTNApplyLog = 0.0;
@@ -575,7 +652,7 @@ void LTNRestoreTimeView(UIView *tv) {
             if ([v isKindOfClass:[UILabel class]]) {
                 UILabel *l = (UILabel *)v;
                 UIFont *origF = objc_getAssociatedObject(l, kLTNOrigFontKey);
-                if ([origF isKindOfClass:[UIFont class]] && !LTNIsOurFont(origF)) l.font = origF;
+                if ([origF isKindOfClass:[UIFont class]] && !LTNIsOurFont(origF)) LTNCallOrigSetFont(l, origF);
                 NSValue *origRV = objc_getAssociatedObject(l, kLTNOrigFrameKey);
                 if ([origRV isKindOfClass:[NSValue class]]) l.frame = origRV.CGRectValue;
                 objc_setAssociatedObject(l, kLTNAppliedFontKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -652,84 +729,79 @@ CGRect LTNInkRectInWindowForTimeView(UIView *tv) {
 }
 
 // ===================== UILabel / CSProminentTimeView 原生 hook =====================
-static IMP sOrigLabelSetFont = NULL;
-static IMP sOrigLabelSetAttrText = NULL;
 static IMP sOrigLabelSetFrame = NULL;
 static IMP sOrigLabelSetTextColor = NULL;
 static IMP sOrigTVLayout = NULL;
 static IMP sOrigTVUpdateStr = NULL;
 
 static void LTH_UILabelSetFont(id self, SEL _cmd, UIFont *font) {
-    if (sInAdjust || !font) {
-        if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(self, _cmd, font);
-        return;
-    }
-    UIView *tv = nil;
-    if (!LTNInTimeView(self, &tv)) {
-        if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(self, _cmd, font);
+    if (sInAdjust || !font || !LTNInTimeView(self, NULL) || !LTNEnabledNow()) {
+        BOOL prev = sInAdjust; sInAdjust = YES;
+        LTNCallOrigSetFont((UILabel *)self, font);
+        sInAdjust = prev;
         return;
     }
     UILabel *lbl = (UILabel *)self;
-    if (!LTNEnabledNow()) {
-        BOOL had = (objc_getAssociatedObject(lbl, kLTNAppliedFontKey) != nil || objc_getAssociatedObject(lbl, kLTNAppliedFrameKey) != nil);
-        if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(self, _cmd, font);
-        if (had) LTNRestoreTimeView(tv);
-        return;
-    }
-    // 原生传入的字体是原生 font（非我们的 axs66）时缓存为原生基准字体
-    if (!LTNIsOurFont(font)) {
-        objc_setAssociatedObject(lbl, kLTNOrigFontKey, font, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else {
-        font = LTNOrigFontForLabel(lbl); // 防止原生把已变体字体回灌进 setFont: 造成叠加
-    }
-    CGFloat fSz = LTNPointSizeNow(); if (fSz <= 0.0) fSz = font.pointSize;
-    UIFont *newF = LTNMakeFont(fSz, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: font;
+    UIFont *origF = font;
+    if (LTNIsOurFont(font)) origF = LTNOrigFontForLabel(lbl);
+    else objc_setAssociatedObject(lbl, kLTNOrigFontKey, font, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIFont *newF = LTNMappedFont(origF, origF) ?: origF;
     objc_setAssociatedObject(lbl, kLTNAppliedFontKey, newF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    sInAdjust = YES;
-    if (sOrigLabelSetFont) ((void (*)(id, SEL, UIFont *))sOrigLabelSetFont)(self, _cmd, newF);
-    sInAdjust = NO;
-    LTNApplyLabelGeometry(lbl, font, newF);
-    if (LTNGlassOnNow()) LTNGlassSyncLabelInternal(lbl);
+    BOOL prevAdj = sInAdjust; sInAdjust = YES;
+    LTNCallOrigSetFont(lbl, newF);
+    sInAdjust = prevAdj;
+    LTNApplyLabelGeometry(lbl, origF, newF);
 }
 
 static void LTH_UILabelSetAttrText(id self, SEL _cmd, NSAttributedString *attr) {
     if (sInAdjust || !attr || !LTNInTimeView(self, NULL) || !LTNEnabledNow()) {
-        if (sOrigLabelSetAttrText) ((void (*)(id, SEL, NSAttributedString *))sOrigLabelSetAttrText)(self, _cmd, attr);
+        BOOL prev = sInAdjust; sInAdjust = YES;
+        LTNCallOrigSetAttr((UILabel *)self, attr);
+        sInAdjust = prev;
         return;
     }
     UILabel *lbl = (UILabel *)self;
-    __block UIFont *origF = lbl.font;
+    __block UIFont *origF = nil;
     [attr enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, attr.length) options:0 usingBlock:^(id val, NSRange r, BOOL *stop) {
-        if ([val isKindOfClass:[UIFont class]] && !LTNIsOurFont(val)) { origF = (UIFont *)val; *stop = YES; }
+        if ([val isKindOfClass:[UIFont class]]) {
+            UIFont *f = (UIFont *)val;
+            if (!LTNIsOurFont(f)) { origF = f; *stop = YES; }
+        }
     }];
-    if (!origF || LTNIsOurFont(origF)) origF = LTNOrigFontForLabel(lbl);
+    if (!origF) origF = LTNOrigFontForLabel(lbl);
     objc_setAssociatedObject(lbl, kLTNOrigFontKey, origF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    CGFloat fSz2 = LTNPointSizeNow(); if (fSz2 <= 0.0) fSz2 = origF.pointSize;
-    UIFont *newF = LTNMakeFont(fSz2, LTNHGHTNow(), LTNWDTHNow(), LTNWGHTNow()) ?: origF;
+    UIFont *newF = LTNMappedFont(origF, origF) ?: origF;
     objc_setAssociatedObject(lbl, kLTNAppliedFontKey, newF, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSMutableAttributedString *m = [attr mutableCopy];
     [m addAttribute:NSFontAttributeName value:newF range:NSMakeRange(0, m.length)];
-    sInAdjust = YES;
-    if (sOrigLabelSetAttrText) ((void (*)(id, SEL, NSAttributedString *))sOrigLabelSetAttrText)(self, _cmd, m);
-    sInAdjust = NO;
+    BOOL prevAdj = sInAdjust; sInAdjust = YES;
+    LTNCallOrigSetAttr(lbl, m);
+    sInAdjust = prevAdj;
     LTNApplyLabelGeometry(lbl, origF, newF);
-    if (LTNGlassOnNow()) LTNGlassSyncLabelInternal(lbl);
 }
 
 static void LTNEnsureConcreteLabelHooks(Class cls) {
     if (!cls || cls == [UILabel class]) return;
     for (int i = 0; i < sSubLabelCount; i++) if (sSubLabelClasses[i] == cls) return;
-    if (sSubLabelCount < 32) sSubLabelClasses[sSubLabelCount++] = cls;
-    // 仅拦截子类自己重写的字体入口（如 _UIAnimatingLabel setFont:），内部统一走 UILabel 原始 setFont: 避免交叉淡入把变体字体冲掉
+    if (sSubLabelCount >= 32) return;
+    int idx = sSubLabelCount++;
+    sSubLabelClasses[idx] = cls;
+    sSubOrigFontIMP[idx] = NULL;
+    sSubOrigAttrIMP[idx] = NULL;
+    // 195：保存子类自己的原始 IMP（_UIAnimatingLabel 的 setFont:/setAttributedText:），调用时链式调用原实现
     if (LTNClassHasDirectMethod(cls, @selector(setFont:))) {
         Method m = class_getInstanceMethod(cls, @selector(setFont:));
-        if (m && method_getImplementation(m) != (IMP)LTH_UILabelSetFont) {
+        IMP cur = m ? method_getImplementation(m) : NULL;
+        if (cur && cur != (IMP)LTH_UILabelSetFont) {
+            sSubOrigFontIMP[idx] = cur;
             method_setImplementation(m, (IMP)LTH_UILabelSetFont);
         }
     }
     if (LTNClassHasDirectMethod(cls, @selector(setAttributedText:))) {
         Method m = class_getInstanceMethod(cls, @selector(setAttributedText:));
-        if (m && method_getImplementation(m) != (IMP)LTH_UILabelSetAttrText) {
+        IMP cur = m ? method_getImplementation(m) : NULL;
+        if (cur && cur != (IMP)LTH_UILabelSetAttrText) {
+            sSubOrigAttrIMP[idx] = cur;
             method_setImplementation(m, (IMP)LTH_UILabelSetAttrText);
         }
     }
@@ -759,15 +831,7 @@ static void LTH_UILabelSetFrame(id self, SEL _cmd, CGRect rect) {
 }
 
 static void LTH_UILabelSetTextColor(id self, SEL _cmd, UIColor *color) {
-    if (sInAdjust) {
-        if (sOrigLabelSetTextColor) ((void (*)(id, SEL, UIColor *))sOrigLabelSetTextColor)(self, _cmd, color);
-        return;
-    }
-    if (LTNInTimeView(self, NULL) && objc_getAssociatedObject(self, kLTNGlassViewKey) != nil && LTNGlassOnNow()) {
-        if (color && ![color isEqual:UIColor.clearColor]) objc_setAssociatedObject(self, kLTNGlassColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (sOrigLabelSetTextColor) ((void (*)(id, SEL, UIColor *))sOrigLabelSetTextColor)(self, _cmd, UIColor.clearColor);
-        return;
-    }
+    // 195：原生颜色完全走系统原生 textColor，不拦截、不改透明
     if (color && ![color isEqual:UIColor.clearColor]) objc_setAssociatedObject(self, kLTNGlassColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (sOrigLabelSetTextColor) ((void (*)(id, SEL, UIColor *))sOrigLabelSetTextColor)(self, _cmd, color);
 }
@@ -780,6 +844,24 @@ static void LTH_TVLayoutSubviews(id self, SEL _cmd) {
 static void LTH_TVUpdateTimeString(id self, SEL _cmd) {
     if (sOrigTVUpdateStr) ((void (*)(id, SEL))sOrigTVUpdateStr)(self, _cmd);
     if (LTNEnabledNow()) LTNApplyToTimeView((UIView *)self);
+}
+static IMP sOrigTVSetPrimaryFont = NULL;
+static void LTH_TVSetPrimaryFont(id self, SEL _cmd, UIFont *font) {
+    if (font && !LTNIsOurFont(font) && LTNEnabledNow()) {
+        UIFont *nf = LTNMappedFont(font, font);
+        if (nf) font = nf;
+    }
+    if (sOrigTVSetPrimaryFont) ((void (*)(id, SEL, UIFont *))sOrigTVSetPrimaryFont)(self, _cmd, font);
+}
+static IMP sOrigTVProminentFont = NULL;
+static id LTH_TVProminentFontFromBase(id self, SEL _cmd, id baseFont, BOOL light, BOOL land) {
+    id origF = sOrigTVProminentFont ? ((id (*)(id, SEL, id, BOOL, BOOL))sOrigTVProminentFont)(self, _cmd, baseFont, light, land) : nil;
+    if (LTNEnabledNow() && [baseFont isKindOfClass:[UIFont class]]) {
+        if (LTNIsOurFont(origF)) return origF;
+        UIFont *nf = LTNMappedFont((UIFont *)baseFont, [origF isKindOfClass:[UIFont class]] ? (UIFont *)origF : nil);
+        if (nf) return nf;
+    }
+    return origF;
 }
 
 void LTNSetProviders(LTNProviderBlocks providers, void (^logBlock)(NSString *)) {
@@ -799,6 +881,14 @@ void LTNInstallHooks(void) {
     if (sTVClass) {
         LTNRuntimeHook(sTVClass, @selector(layoutSubviews), (IMP)LTH_TVLayoutSubviews, &sOrigTVLayout);
         LTNRuntimeHook(sTVClass, NSSelectorFromString(@"_updateTimeString"), (IMP)LTH_TVUpdateTimeString, &sOrigTVUpdateStr);
+        LTNRuntimeHook(sTVClass, NSSelectorFromString(@"setPrimaryFont:"), (IMP)LTH_TVSetPrimaryFont, &sOrigTVSetPrimaryFont);
+        SEL selPF = NSSelectorFromString(@"_prominentFontFromBaseFont:usingLightVariant:usingLandscapeVariant:");
+        Method mPF = class_getClassMethod(sTVClass, selPF);
+        if (mPF) {
+            sOrigTVProminentFont = method_getImplementation(mPF);
+            method_setImplementation(mPF, (IMP)LTH_TVProminentFontFromBase);
+        }
+        LTNLog([NSString stringWithFormat:@"原生字体源头映射 hook: setPrimaryFont=%d prominentFontClassMethod=%d", sOrigTVSetPrimaryFont != NULL, mPF != NULL]);
     }
     LTNEnsureFont();
     LTNLog([NSString stringWithFormat:@"原生拉长 hook 已安装 tvCls=%d", sTVClass != nil]);

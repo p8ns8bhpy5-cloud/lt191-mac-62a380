@@ -14,6 +14,7 @@ typedef struct LTNProviderBlocks {
     CGFloat (^wght)(void);          // wght 1~1000
     BOOL (^glassEnabled)(void);     // 玻璃强度层开关
     CGFloat (^glassStrength)(void); // 玻璃强度 0~1
+    void (^onNativeWeight)(CGFloat wght); // 195：原生字体下发权重变化时同步（用于原生粗细滑杆跟随）
 } LTNProviderBlocks;
 
 void LTNSetProviders(LTNProviderBlocks providers, void (^logBlock)(NSString *));
